@@ -1,0 +1,5 @@
+[
+  { "key": "ctrl+n", "mac": "cmd+n", "command": "layout.newTab" },
+  { "key": "ctrl+w", "mac": "cmd+w", "command": "layout.closeActiveTab" },
+  { "key": "ctrl+b", "mac": "cmd+b", "command": "layout.toggleSidebar" }
+]

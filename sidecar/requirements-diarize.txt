@@ -1,0 +1,3 @@
+# Speaker diarization support — install separately (pulls in ~3 GB of PyTorch)
+# Run: uv pip install -r requirements-diarize.txt --python <managed_env>
+pyannote.audio>=3.1.0

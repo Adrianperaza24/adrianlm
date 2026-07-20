@@ -1,0 +1,63 @@
+import { useSettingsStore } from "../../store/settingsStore";
+import { useLayoutStore } from "../../store/layoutStore";
+
+export function ActivityBar() {
+  const { settings, updateSettings } = useSettingsStore();
+  const { activityBarPosition: position, activityPanelOpen } = settings;
+  const moveActivityBarTo = useLayoutStore((s) => s.moveActivityBarTo);
+
+  const borderClass =
+    position === "left" ? "border-r border-subtle" : "border-l border-subtle";
+
+  const btnClass = (active: boolean) =>
+    `flex h-9 w-9 items-center justify-center rounded transition-colors ${
+      active
+        ? "text-primary bg-hover"
+        : "text-secondary hover:bg-hover hover:text-primary"
+    }`;
+
+  return (
+    <div
+      className={`flex w-12 shrink-0 flex-col items-center justify-between bg-base py-2 ${borderClass}`}
+    >
+      <div className="flex flex-col items-center gap-1">
+        {/* Explorer toggle */}
+        <button
+          onClick={() => updateSettings({ activityPanelOpen: !activityPanelOpen })}
+          title="Explorer"
+          className={btnClass(activityPanelOpen)}
+        >
+          <svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" strokeWidth="1.3">
+            <path d="M4 2h7l4 4v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1z" />
+            <path d="M11 2v4h4" strokeLinecap="round" strokeLinejoin="round" />
+            <line x1="6" y1="9" x2="12" y2="9" strokeLinecap="round" />
+            <line x1="6" y1="12" x2="10" y2="12" strokeLinecap="round" />
+          </svg>
+        </button>
+      </div>
+
+      {/* Sidebar position toggle */}
+      <div className="flex flex-col items-center gap-1 pb-1">
+        <button
+          onClick={() => moveActivityBarTo(position === "left" ? "right" : "left")}
+          title={`Move activity bar to ${position === "left" ? "right" : "left"}`}
+          className="flex h-7 w-7 items-center justify-center rounded text-muted hover:bg-hover hover:text-primary"
+        >
+          <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.2">
+            {position === "right" ? (
+              <>
+                <line x1="10" y1="6" x2="2" y2="6" />
+                <polyline points="5,3 2,6 5,9" />
+              </>
+            ) : (
+              <>
+                <line x1="2" y1="6" x2="10" y2="6" />
+                <polyline points="7,3 10,6 7,9" />
+              </>
+            )}
+          </svg>
+        </button>
+      </div>
+    </div>
+  );
+}

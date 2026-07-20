@@ -1,0 +1,65 @@
+{
+  "global": {
+    "tabEnableClose": true,
+    "tabEnableRename": false,
+    "tabEnableDrag": true,
+    "tabSetEnableDrop": true,
+    "tabSetEnableDrag": true,
+    "tabSetEnableMaximize": true,
+    "tabSetEnableDivide": true,
+    "tabEnablePopout": true,
+    "tabSetEnableTabScrollbar": true,
+    "borderSize": 0,
+    "splitterSize": 5,
+    "tabSetMinWidth": 100,
+    "tabSetMinHeight": 100
+  },
+  "borders": [
+    {
+      "type": "border",
+      "location": "left",
+      "size": 240,
+      "minSize": 150,
+      "selected": -1,
+      "enableAutoHide": true,
+      "children": [
+        {
+          "type": "tab",
+          "id": "sidebar-panel",
+          "name": "Agent Chat",
+          "component": "sidebar",
+          "enableClose": false,
+          "enableDrag": false
+        }
+      ]
+    }
+  ],
+  "layout": {
+    "type": "row",
+    "weight": 100,
+    "children": [
+      {
+        "type": "tabset",
+        "weight": 50,
+        "children": [
+          {
+            "type": "tab",
+            "name": "Media",
+            "component": "blank"
+          }
+        ]
+      },
+      {
+        "type": "tabset",
+        "weight": 50,
+        "children": [
+          {
+            "type": "tab",
+            "name": "Notebook",
+            "component": "blank"
+          }
+        ]
+      }
+    ]
+  }
+}

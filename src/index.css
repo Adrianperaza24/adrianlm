@@ -1,0 +1,374 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root,
+  [data-theme="default-dark"] {
+    --bg-base: #09090b;
+    --bg-surface: #18181b;
+    --bg-overlay: #27272a;
+    --bg-hover: #3f3f46;
+    --text-primary: #e4e4e7;
+    --text-secondary: #a1a1aa;
+    --text-muted: #71717a;
+    --border-subtle: #18181b;
+    --border-color: #27272a;
+    --accent: #6366f1;
+    --accent-hover: #818cf8;
+  }
+
+  [data-theme="catppuccin-mocha"] {
+    --bg-base: #11111b;
+    --bg-surface: #181825;
+    --bg-overlay: #1e1e2e;
+    --bg-hover: #313244;
+    --text-primary: #cdd6f4;
+    --text-secondary: #bac2de;
+    --text-muted: #6c7086;
+    --border-subtle: #1e1e2e;
+    --border-color: #313244;
+    --accent: #cba6f7;
+    --accent-hover: #b4befe;
+  }
+}
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  width: 100%;
+  overflow: hidden;
+}
+
+/* Themed scrollbars */
+::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--bg-hover);
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--text-muted);
+}
+
+/* FlexLayout theme overrides */
+.flexlayout__layout {
+  --color-background: var(--bg-base);
+  --color-base: var(--bg-surface);
+  --color-1: var(--bg-surface);
+  --color-2: var(--bg-overlay);
+  --color-3: var(--bg-hover);
+  --color-4: var(--bg-hover);
+  --color-5: var(--text-muted);
+  --color-6: var(--text-secondary);
+  --color-text: var(--text-primary);
+
+  /* Panel backgrounds */
+  --color-tabset-background: var(--bg-base);
+  --color-tabset-background-selected: var(--bg-surface);
+  --color-tabset-header-background: var(--bg-surface);
+  --color-tabset-divider-line: var(--border-color);
+
+  /* Tab styling */
+  --color-tab-content: var(--bg-base);
+  --color-tab-selected-background: var(--bg-overlay);
+  --color-tab-selected: var(--text-primary);
+  --color-tab-unselected: var(--text-muted);
+
+  /* Splitter */
+  --color-splitter: var(--bg-surface);
+  --color-splitter-hover: var(--accent);
+  --color-splitter-drag: var(--accent);
+
+  /* Drag/drop indicators */
+  --color-drag1: var(--accent);
+  --color-drag2: var(--accent-hover);
+  --color-drag1-background: color-mix(in srgb, var(--accent) 20%, transparent);
+  --color-drag2-background: color-mix(
+    in srgb,
+    var(--accent-hover) 20%,
+    transparent
+  );
+  --color-drag-rect-border: var(--accent);
+  --color-drag-rect-background: var(--bg-overlay);
+  --color-drag-rect: var(--text-primary);
+
+  /* Edge drop markers */
+  --color-edge-marker: var(--accent);
+  --color-edge-icon: var(--text-primary);
+
+  /* Border panels */
+  --color-border-background: var(--bg-surface);
+  --color-border-divider-line: var(--border-color);
+}
+
+/* Drag/drop — smooth snap between drop zones */
+.flexlayout__outline_rect {
+  transition:
+    left 0.06s ease-out,
+    top 0.06s ease-out,
+    width 0.06s ease-out,
+    height 0.06s ease-out;
+}
+
+.flexlayout__outline_rect_edge {
+  transition:
+    left 0.06s ease-out,
+    top 0.06s ease-out,
+    width 0.06s ease-out,
+    height 0.06s ease-out;
+}
+
+/* Edge drop zone indicators — larger hit area, more visible */
+.flexlayout__edge_rect {
+  opacity: 0.85;
+  border-radius: 4px;
+}
+
+/* Active tabset — stronger visual separation from inactive */
+.flexlayout__tabset-selected {
+  background-image: linear-gradient(
+    180deg,
+    var(--bg-base) 0%,
+    var(--bg-surface) 100%
+  );
+}
+
+/* Tabset border — panel distinction */
+.flexlayout__tabset {
+  outline: 1px solid #1f1f25;
+}
+
+/* Drag region cursor — Tauri's drag.js handles startDragging() via this attribute.
+   Do NOT add -webkit-app-region: drag here — it breaks HTML5 DnD in WKWebView. */
+[data-tauri-drag-region] {
+  cursor: default;
+}
+
+/* Completely hide ALL FlexLayout border ribbons so no empty grey column is visible when untoggled */
+.flexlayout__border_top,
+.flexlayout__border_bottom,
+.flexlayout__border_left,
+.flexlayout__border_right {
+  display: none !important;
+}
+
+/* Hide maximize buttons exclusively on the popup panels (sidebar/activity) */
+.flexlayout__border_inner .flexlayout__tab_button_maximize,
+.flexlayout__border_inner [title="Maximize"] {
+  display: none !important;
+}
+
+/* Ensure our native SVG icons inherit correct colors */
+.flexlayout__tab_toolbar_button svg {
+  color: var(--text-secondary);
+}
+.flexlayout__tab_toolbar_button:hover svg {
+  color: var(--text-primary);
+}
+.flexlayout__tab_button_trailing,
+.flexlayout__tab_button_close,
+.flexlayout__tabset_maximize,
+.flexlayout__tab_button_maximize,
+.flexlayout__tab_button_popout,
+.flexlayout__tab_button_overflow {
+  color: var(--text-secondary);
+  transition: color 0.1s;
+}
+
+/* ─── Plyr video player ──────────────────────────────────────────────────── */
+
+/*
+ * Plyr's default layout uses padding-bottom on .plyr__video-wrapper to enforce
+ * aspect ratio (e.g. padding-bottom: 56.25% for 16:9). That intrinsic sizing
+ * fights height:100% — the wrapper grows based on its width, not the container.
+ *
+ * Fix: kill the padding-bottom and make both .plyr and its video-wrapper fill
+ * the container completely. object-fit:contain on the <video> element then
+ * handles letterboxing (black bars) while keeping the content centred.
+ * Plyr already absolutely-positions its controls at the bottom, so they overlay
+ * the video naturally — no extra work needed.
+ */
+
+.video-player-tab {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0%;
+  min-height: 0;
+}
+
+/* plyr div and video-wrapper both fill the tab panel */
+.video-player-tab .plyr,
+.video-player-tab .plyr__video-wrapper {
+  height: 100% !important;
+  width: 100% !important;
+  padding-bottom: 0 !important;
+}
+
+/* Video fills wrapper; object-fit:contain letterboxes and centres the content */
+.video-player-tab .plyr video {
+  position: absolute !important;
+  inset: 0 !important;
+  width: 100% !important;
+  height: 100% !important;
+  object-fit: contain !important;
+}
+
+/* Controls gradient: readable over any content */
+.video-player-tab .plyr__controls {
+  background: linear-gradient(transparent, rgba(0, 0, 0, 0.72)) !important;
+}
+
+/* Settings popup: match app overlay style */
+.video-player-tab .plyr__menu__container {
+  background: var(--bg-overlay) !important;
+  border: 1px solid var(--border-color) !important;
+  border-radius: 6px !important;
+}
+
+.video-player-tab .plyr__menu__container .plyr__control {
+  color: var(--text-secondary) !important;
+}
+
+.video-player-tab .plyr__menu__container [role="menuitemradio"]:checked::before {
+  background: var(--accent) !important;
+}
+
+/* ─────────────────────────────────────────────────────────────────────────── */
+
+/* ─── Notebook prose styles ──────────────────────────────────────────────── */
+
+.notebook-prose {
+  color: var(--text-primary);
+  font-size: 0.9375rem;
+  line-height: 1.75;
+}
+
+.notebook-prose h1,
+.notebook-prose h2,
+.notebook-prose h3,
+.notebook-prose h4,
+.notebook-prose h5,
+.notebook-prose h6 {
+  color: var(--text-primary);
+  font-weight: 600;
+  margin-top: 1.5em;
+  margin-bottom: 0.5em;
+  line-height: 1.3;
+}
+
+.notebook-prose h1 { font-size: 1.75rem; border-bottom: 1px solid var(--border-color); padding-bottom: 0.3em; }
+.notebook-prose h2 { font-size: 1.375rem; border-bottom: 1px solid var(--border-color); padding-bottom: 0.2em; }
+.notebook-prose h3 { font-size: 1.125rem; }
+
+.notebook-prose p {
+  margin-bottom: 1em;
+}
+
+.notebook-prose ul,
+.notebook-prose ol {
+  padding-left: 1.5em;
+  margin-bottom: 1em;
+}
+
+.notebook-prose li {
+  margin-bottom: 0.25em;
+}
+
+.notebook-prose blockquote {
+  border-left: 3px solid var(--accent);
+  margin: 1em 0;
+  padding: 0.25em 1em;
+  color: var(--text-secondary);
+}
+
+.notebook-prose code {
+  font-family: ui-monospace, "Cascadia Code", "Fira Code", monospace;
+  font-size: 0.875em;
+  background: var(--bg-overlay);
+  border: 1px solid var(--border-color);
+  border-radius: 3px;
+  padding: 0.1em 0.35em;
+  color: var(--accent);
+}
+
+.notebook-prose pre {
+  background: var(--bg-overlay);
+  border: 1px solid var(--border-color);
+  border-radius: 6px;
+  padding: 1em;
+  overflow-x: auto;
+  margin-bottom: 1em;
+}
+
+.notebook-prose pre code {
+  background: none;
+  border: none;
+  padding: 0;
+  color: var(--text-primary);
+  font-size: 0.875rem;
+}
+
+.notebook-prose table {
+  border-collapse: collapse;
+  width: 100%;
+  margin-bottom: 1em;
+  font-size: 0.875rem;
+}
+
+.notebook-prose th,
+.notebook-prose td {
+  border: 1px solid var(--border-color);
+  padding: 0.4em 0.75em;
+  text-align: left;
+}
+
+.notebook-prose th {
+  background: var(--bg-overlay);
+  color: var(--text-secondary);
+  font-weight: 600;
+}
+
+.notebook-prose a {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.notebook-prose hr {
+  border: none;
+  border-top: 1px solid var(--border-color);
+  margin: 1.5em 0;
+}
+
+.notebook-prose img {
+  max-width: 100%;
+  border-radius: 4px;
+}
+
+.notebook-prose input[type="checkbox"] {
+  margin-right: 0.4em;
+}
+
+/* ─────────────────────────────────────────────────────────────────────────── */
+
+.flexlayout__tab_button_trailing:hover,
+.flexlayout__tab_button_close:hover,
+.flexlayout__tabset_maximize:hover,
+.flexlayout__tab_button_maximize:hover,
+.flexlayout__tab_button_popout:hover,
+.flexlayout__tab_button_overflow:hover {
+  color: var(--text-primary);
+}

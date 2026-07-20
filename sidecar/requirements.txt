@@ -1,0 +1,6 @@
+# Core transcription — installed on all platforms
+faster-whisper>=1.0.0
+
+# Apple Silicon only — ~7x faster via Apple Neural Engine (ANE)
+# uv handles this automatically via the platform marker
+mlx-whisper>=0.3.0 ; sys_platform == "darwin" and platform_machine == "arm64"
