@@ -16,7 +16,11 @@ export default {
         color: "var(--border-color)",
         accent: "var(--accent)",
         "accent-hover": "var(--accent-hover)",
-      }
+      },
+      fontFamily: {
+        sans: ["'Inter'", "ui-sans-serif", "system-ui", "sans-serif"],
+        mono: ["'JetBrains Mono'", "ui-monospace", "SFMono-Regular", "monospace"],
+      },
     },
   },
   plugins: [],

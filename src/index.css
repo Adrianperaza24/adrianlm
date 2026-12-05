@@ -45,6 +45,9 @@ body,
   height: 100%;
   width: 100%;
   overflow: hidden;
+  font-family: 'Inter', ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
 }
 
 /* Themed scrollbars */
@@ -252,10 +255,13 @@ body,
 
 .notebook-prose {
   color: var(--text-primary);
-  font-size: 0.9375rem;
+  font-family: 'Inter', ui-sans-serif, system-ui, sans-serif;
+  font-size: 1rem;
   line-height: 1.75;
+  letter-spacing: -0.011em;
 }
 
+/* Headings with optical hierarchy and harmonious spacing */
 .notebook-prose h1,
 .notebook-prose h2,
 .notebook-prose h3,
@@ -263,106 +269,350 @@ body,
 .notebook-prose h5,
 .notebook-prose h6 {
   color: var(--text-primary);
+  font-family: 'Inter', ui-sans-serif, system-ui, sans-serif;
   font-weight: 600;
-  margin-top: 1.5em;
-  margin-bottom: 0.5em;
   line-height: 1.3;
 }
 
-.notebook-prose h1 { font-size: 1.75rem; border-bottom: 1px solid var(--border-color); padding-bottom: 0.3em; }
-.notebook-prose h2 { font-size: 1.375rem; border-bottom: 1px solid var(--border-color); padding-bottom: 0.2em; }
-.notebook-prose h3 { font-size: 1.125rem; }
+.notebook-prose h1 {
+  font-size: 1.875rem;
+  font-weight: 700;
+  letter-spacing: -0.025em;
+  margin-top: 1.75em;
+  margin-bottom: 0.5em;
+}
+
+.notebook-prose h2 {
+  font-size: 1.45rem;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  margin-top: 1.5em;
+  margin-bottom: 0.4em;
+}
+
+.notebook-prose h3 {
+  font-size: 1.2rem;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  margin-top: 1.3em;
+  margin-bottom: 0.35em;
+}
+
+.notebook-prose h4 {
+  font-size: 1.05rem;
+  font-weight: 600;
+  margin-top: 1.1em;
+  margin-bottom: 0.3em;
+}
 
 .notebook-prose p {
-  margin-bottom: 1em;
+  margin-bottom: 1.1em;
+}
+
+.notebook-prose strong {
+  color: var(--text-primary);
+  font-weight: 600;
 }
 
 .notebook-prose ul,
 .notebook-prose ol {
   padding-left: 1.5em;
-  margin-bottom: 1em;
+  margin-bottom: 1.1em;
 }
 
 .notebook-prose li {
+  margin-bottom: 0.35em;
+}
+
+.notebook-prose li > p {
   margin-bottom: 0.25em;
 }
 
-.notebook-prose blockquote {
+/* Blockquotes */
+.notebook-prose blockquote:not([data-callout]) {
   border-left: 3px solid var(--accent);
-  margin: 1em 0;
-  padding: 0.25em 1em;
+  background: color-mix(in srgb, var(--accent) 5%, transparent);
+  margin: 1.25em 0;
+  padding: 0.6em 1.2em;
+  border-radius: 0 6px 6px 0;
+  color: var(--text-secondary);
+  font-style: normal;
+}
+
+/* Callouts / Admonitions (Obsidian / GitHub style) */
+.notebook-prose blockquote[data-callout],
+.notebook-prose .callout {
+  border-left: 4px solid var(--accent);
+  background: color-mix(in srgb, var(--bg-surface) 70%, transparent);
+  border-radius: 6px;
+  padding: 0.85em 1.15em;
+  margin: 1.25em 0;
+  border: 1px solid var(--border-color);
+  border-left-width: 4px;
+}
+
+.notebook-prose .callout-note {
+  border-left-color: #3b82f6;
+  background: color-mix(in srgb, #3b82f6 8%, var(--bg-surface));
+}
+
+.notebook-prose .callout-tip {
+  border-left-color: #10b981;
+  background: color-mix(in srgb, #10b981 8%, var(--bg-surface));
+}
+
+.notebook-prose .callout-important {
+  border-left-color: #8b5cf6;
+  background: color-mix(in srgb, #8b5cf6 8%, var(--bg-surface));
+}
+
+.notebook-prose .callout-warning {
+  border-left-color: #f59e0b;
+  background: color-mix(in srgb, #f59e0b 8%, var(--bg-surface));
+}
+
+.notebook-prose .callout-caution {
+  border-left-color: #ef4444;
+  background: color-mix(in srgb, #ef4444 8%, var(--bg-surface));
+}
+
+.notebook-prose .callout-title {
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  gap: 0.5em;
+  margin-bottom: 0.5em;
+  font-size: 0.9em;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+/* Inline Code */
+.notebook-prose code:not(pre code) {
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+  font-size: 0.85em;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-color);
+  border-radius: 4px;
+  padding: 0.15em 0.4em;
+  color: var(--accent-hover);
+}
+
+/* Code Blocks */
+.notebook-prose pre,
+.notebook-prose .code-fence,
+.notebook-prose .code_block {
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+  background: var(--bg-surface) !important;
+  border: 1px solid var(--border-color);
+  border-radius: 8px;
+  padding: 1.1em;
+  overflow-x: auto;
+  margin: 1.3em 0;
+  position: relative;
+}
+
+.notebook-prose pre code,
+.notebook-prose .code-fence code,
+.notebook-prose .code_block code {
+  background: none !important;
+  border: none !important;
+  padding: 0 !important;
+  color: var(--text-primary);
+  font-size: 0.875rem;
+  line-height: 1.65;
+  font-family: inherit;
+}
+
+/* Syntax Highlighting (Prism theme tailored for dark/catppuccin palettes) */
+.token.comment,
+.token.prolog,
+.token.doctype,
+.token.cdata {
+  color: var(--text-muted);
+  font-style: italic;
+}
+
+.token.punctuation {
   color: var(--text-secondary);
 }
 
-.notebook-prose code {
-  font-family: ui-monospace, "Cascadia Code", "Fira Code", monospace;
-  font-size: 0.875em;
-  background: var(--bg-overlay);
-  border: 1px solid var(--border-color);
-  border-radius: 3px;
-  padding: 0.1em 0.35em;
-  color: var(--accent);
+.token.property,
+.token.tag,
+.token.boolean,
+.token.number,
+.token.constant,
+.token.symbol,
+.token.deleted {
+  color: #f87171;
 }
 
-.notebook-prose pre {
-  background: var(--bg-overlay);
+.token.selector,
+.token.attr-name,
+.token.string,
+.token.char,
+.token.builtin,
+.token.inserted {
+  color: #34d399;
+}
+
+.token.operator,
+.token.entity,
+.token.url,
+.language-css .token.string,
+.style .token.string {
+  color: #38bdf8;
+}
+
+.token.atrule,
+.token.attr-value,
+.token.keyword {
+  color: #a78bfa;
+  font-weight: 500;
+}
+
+.token.function,
+.token.class-name {
+  color: #fbbf24;
+}
+
+.token.regex,
+.token.important,
+.token.variable {
+  color: #f472b6;
+}
+
+/* Tables */
+.notebook-prose table {
+  border-collapse: separate;
+  border-spacing: 0;
+  width: 100%;
+  margin: 1.4em 0;
+  font-size: 0.875rem;
   border: 1px solid var(--border-color);
   border-radius: 6px;
-  padding: 1em;
-  overflow-x: auto;
-  margin-bottom: 1em;
-}
-
-.notebook-prose pre code {
-  background: none;
-  border: none;
-  padding: 0;
-  color: var(--text-primary);
-  font-size: 0.875rem;
-}
-
-.notebook-prose table {
-  border-collapse: collapse;
-  width: 100%;
-  margin-bottom: 1em;
-  font-size: 0.875rem;
+  overflow: hidden;
 }
 
 .notebook-prose th,
 .notebook-prose td {
-  border: 1px solid var(--border-color);
-  padding: 0.4em 0.75em;
+  border-bottom: 1px solid var(--border-color);
+  border-right: 1px solid var(--border-color);
+  padding: 0.55em 0.85em;
   text-align: left;
 }
 
+.notebook-prose tr:last-child td {
+  border-bottom: none;
+}
+
+.notebook-prose th:last-child,
+.notebook-prose td:last-child {
+  border-right: none;
+}
+
 .notebook-prose th {
-  background: var(--bg-overlay);
+  background: var(--bg-surface);
   color: var(--text-secondary);
   font-weight: 600;
 }
 
-.notebook-prose a {
-  color: var(--accent);
-  text-decoration: underline;
-  text-underline-offset: 2px;
+.notebook-prose tr:nth-child(even) td {
+  background: color-mix(in srgb, var(--bg-surface) 35%, transparent);
 }
 
+/* Task Lists */
+.notebook-prose input[type="checkbox"] {
+  accent-color: var(--accent);
+  width: 1rem;
+  height: 1rem;
+  margin-right: 0.5em;
+  vertical-align: -0.15em;
+  cursor: pointer;
+}
+
+.notebook-prose li:has(input[type="checkbox"]:checked) {
+  color: var(--text-muted);
+  text-decoration: line-through;
+}
+
+/* KaTeX Math Blocks */
+.notebook-prose .katex-display {
+  margin: 1.25em 0;
+  padding: 0.8em;
+  background: color-mix(in srgb, var(--bg-surface) 50%, transparent);
+  border-radius: 6px;
+  border: 1px solid var(--border-color);
+  overflow-x: auto;
+}
+
+.notebook-prose .katex {
+  font-size: 1.05em;
+  color: var(--text-primary);
+}
+
+/* Horizontal Rule */
 .notebook-prose hr {
   border: none;
   border-top: 1px solid var(--border-color);
-  margin: 1.5em 0;
+  margin: 2em 0;
 }
 
-.notebook-prose img {
-  max-width: 100%;
-  border-radius: 4px;
+/* Links */
+.notebook-prose a {
+  color: var(--accent-hover);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  transition: color 0.15s;
 }
 
-.notebook-prose input[type="checkbox"] {
-  margin-right: 0.4em;
+.notebook-prose a:hover {
+  color: var(--text-primary);
 }
 
-/* ─────────────────────────────────────────────────────────────────────────── */
+/* ProseMirror & Milkdown Core Overrides */
+.ProseMirror {
+  outline: none !important;
+  min-height: calc(100vh - 200px);
+}
+
+.ProseMirror-selectednode {
+  outline: 2px solid var(--accent) !important;
+  outline-offset: 2px;
+}
+
+.ProseMirror ::selection {
+  background: color-mix(in srgb, var(--accent) 30%, transparent);
+}
+
+/* Floating Tooltip & Slash Menu Styling */
+.milkdown-menu,
+.milkdown-slash-menu {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-color);
+  border-radius: 8px;
+  box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.5), 0 8px 10px -6px rgba(0, 0, 0, 0.4);
+  padding: 4px;
+  z-index: 100;
+}
+
+.milkdown-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 5px;
+  font-size: 0.8125rem;
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: background 0.1s, color 0.1s;
+}
+
+.milkdown-menu-item:hover,
+.milkdown-menu-item.active {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
 
 .flexlayout__tab_button_trailing:hover,
 .flexlayout__tab_button_close:hover,
