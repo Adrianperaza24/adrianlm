@@ -171,3 +171,81 @@ export function healTabsetPanelTypes(model: Model): void {
     );
   }
 }
+
+/**
+ * Synchronizes tabs when a file or directory is renamed.
+ * If a directory was renamed, all descendant file tabs are updated.
+ */
+export function handleFileRenamed(oldPath: string, newPath: string): void {
+  const layoutStore = useLayoutStore.getState();
+  const model = layoutStore.model;
+  if (!model) return;
+
+  let changed = false;
+  model.visitNodes((node) => {
+    if (node.getType() === "tab") {
+      const tab = node as TabNode;
+      const currentFilePath: string | undefined = tab.getConfig()?.filePath;
+      if (!currentFilePath) return;
+
+      if (currentFilePath === oldPath) {
+        const newName = getFileName(newPath);
+        model.doAction(
+          Actions.updateNodeAttributes(tab.getId(), {
+            name: newName,
+            config: { ...tab.getConfig(), filePath: newPath },
+          }),
+        );
+        changed = true;
+      } else if (currentFilePath.startsWith(oldPath + "/")) {
+        const updatedPath = newPath + currentFilePath.slice(oldPath.length);
+        const newName = getFileName(updatedPath);
+        model.doAction(
+          Actions.updateNodeAttributes(tab.getId(), {
+            name: newName,
+            config: { ...tab.getConfig(), filePath: updatedPath },
+          }),
+        );
+        changed = true;
+      }
+    }
+  });
+
+  if (changed) {
+    layoutStore.persistLayout();
+  }
+}
+
+/**
+ * Synchronizes tabs when a file or directory is deleted.
+ * Closes any tab associated with the path or its descendants.
+ */
+export function handleFileDeleted(deletedPath: string): void {
+  const layoutStore = useLayoutStore.getState();
+  const model = layoutStore.model;
+  if (!model) return;
+
+  const tabsToDelete: string[] = [];
+  model.visitNodes((node) => {
+    if (node.getType() === "tab") {
+      const tab = node as TabNode;
+      const currentFilePath: string | undefined = tab.getConfig()?.filePath;
+      if (!currentFilePath) return;
+
+      if (
+        currentFilePath === deletedPath ||
+        currentFilePath.startsWith(deletedPath + "/")
+      ) {
+        tabsToDelete.push(tab.getId());
+      }
+    }
+  });
+
+  if (tabsToDelete.length > 0) {
+    for (const tabId of tabsToDelete) {
+      model.doAction(Actions.deleteTab(tabId));
+    }
+    layoutStore.persistLayout();
+  }
+}
+

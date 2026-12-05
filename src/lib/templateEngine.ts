@@ -1,5 +1,6 @@
-import { readDir, readTextFile, writeTextFile, mkdir, exists, readFile, writeFile } from "@tauri-apps/plugin-fs";
-import { join, extname } from "@tauri-apps/api/path";
+import { invoke } from "@tauri-apps/api/core";
+import { join } from "@tauri-apps/api/path";
+import { handleFileRenamed, handleFileDeleted } from "./tabRouter";
 
 export interface TemplateEntry {
   name: string;
@@ -11,121 +12,110 @@ export interface TemplateEntry {
  * Lists all templates available in the `.templates` directory at the root workspace.
  */
 export async function getTemplates(rootPath: string): Promise<TemplateEntry[]> {
-  const templatesDir = await join(rootPath, ".templates");
-  const dirExists = await exists(templatesDir);
-  if (!dirExists) {
+  try {
+    const entries = await invoke<TemplateEntry[]>("get_templates", { rootPath });
+    return entries;
+  } catch (err) {
+    console.error("[TemplateEngine] Failed to get templates:", err);
     return [];
   }
-  
-  const entries = await readDir(templatesDir);
-  const result: TemplateEntry[] = [];
-  for (const e of entries) {
-    // skip hidden files (like .DS_Store)
-    if (e.name.startsWith(".")) continue;
-    result.push({
-      name: e.name,
-      path: await join(templatesDir, e.name),
-      isDir: e.isDirectory,
-    });
-  }
-  return result;
 }
 
 /**
- * Creates a new file or directory template at targetDir.
+ * Seeds starter templates into the workspace's `.templates` directory if not present.
+ */
+export async function seedDefaultTemplates(rootPath: string): Promise<string[]> {
+  try {
+    const created = await invoke<string[]>("seed_default_templates", { rootPath });
+    return created;
+  } catch (err) {
+    console.error("[TemplateEngine] Failed to seed default templates:", err);
+    return [];
+  }
+}
+
+/**
+ * Formats current date as YYYY-MM-DD.
+ */
+function getLocalDateString(): string {
+  const now = new Date();
+  const year = now.getFullYear();
+  const month = String(now.getMonth() + 1).padStart(2, "0");
+  const day = String(now.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+/**
+ * Creates a new file or directory from a template at targetDir.
  */
 export async function createFromTemplate(
   templatePath: string,
   targetDir: string,
   providedName: string,
-  isDir: boolean
-): Promise<void> {
-  if (isDir) {
-    const newDirPath = await join(targetDir, providedName);
-    await copyTemplateRecursive(templatePath, newDirPath, providedName);
-  } else {
-    let finalName = providedName;
-    try {
-      const baseExt = await extname(templatePath);
-      if (baseExt && !finalName.endsWith(`.${baseExt}`)) {
-        finalName = `${finalName}.${baseExt}`;
-      }
-    } catch {
-      // extname throws if no extension
-    }
-    const newFilePath = await join(targetDir, finalName);
-    await copyAndProcessFile(templatePath, newFilePath, providedName);
-  }
+  isDir: boolean,
+): Promise<string> {
+  const dateStr = getLocalDateString();
+  const createdPath = await invoke<string>("apply_template", {
+    templatePath,
+    targetDir,
+    providedName: providedName.trim(),
+    dateStr,
+    isDir,
+  });
+  return createdPath;
 }
 
 /**
- * Recursively copies a directory, processing text files to replace {{TITLE}}
+ * Helper to create an empty folder.
  */
-async function copyTemplateRecursive(srcDir: string, destDir: string, providedName: string) {
-  const destExists = await exists(destDir);
-  if (!destExists) {
-    await mkdir(destDir, { recursive: true });
-  }
-
-  const entries = await readDir(srcDir);
-  for (const entry of entries) {
-    // Skip hidden files like .DS_Store
-    if (entry.name.startsWith(".")) continue;
-
-    const srcPath = await join(srcDir, entry.name);
-    // Replace {{TITLE}} in filename if present
-    const newName = entry.name.replace(/\{\{TITLE\}\}/g, providedName);
-    const destPath = await join(destDir, newName);
-
-    if (entry.isDirectory) {
-      await copyTemplateRecursive(srcPath, destPath, providedName);
-    } else {
-      await copyAndProcessFile(srcPath, destPath, providedName);
-    }
-  }
-}
-
-const TEXT_EXTENSIONS = [
-  'md', 'txt', 'json', 'ts', 'tsx', 'js', 'jsx', 'csv', 'html', 'css', 'excalidraw'
-];
-
-/**
- * Copies a file. If it's a known text format, it performs string replacement.
- */
-async function copyAndProcessFile(srcPath: string, destPath: string, providedName: string) {
-  let ext = "";
-  try {
-    ext = await extname(srcPath);
-  } catch {}
-  
-  if (ext && TEXT_EXTENSIONS.includes(ext.toLowerCase())) {
-    try {
-      const content = await readTextFile(srcPath);
-      const newContent = content.replace(/\{\{TITLE\}\}/g, providedName);
-      await writeTextFile(destPath, newContent);
-      return;
-    } catch (e) {
-      console.warn(`[TemplateEngine] Failed to process as text file: ${srcPath}. Falling back to binary copy.`, e);
-    }
-  }
-
-  // Binary copy fallback
-  const binaryData = await readFile(srcPath);
-  await writeFile(destPath, binaryData);
+export async function createEmptyFolder(targetDir: string, name: string): Promise<string> {
+  const trimmed = name.trim();
+  const folderPath = await join(targetDir, trimmed);
+  await invoke("create_folder", { path: folderPath });
+  return folderPath;
 }
 
 /**
- * Helper to create an empty folder
+ * Helper to create an empty file.
+ * If no extension is specified, `.md` is automatically appended to protect against filtering.
  */
-export async function createEmptyFolder(targetDir: string, name: string): Promise<void> {
-  const path = await join(targetDir, name);
-  await mkdir(path, { recursive: true });
+export async function createEmptyFile(targetDir: string, name: string): Promise<string> {
+  let fileName = name.trim();
+  if (!fileName.includes(".")) {
+    fileName = `${fileName}.md`;
+  }
+  const filePath = await join(targetDir, fileName);
+  await invoke("create_file", { path: filePath, content: "" });
+  return filePath;
 }
 
 /**
- * Helper to create an empty file
+ * Renames a file or folder and synchronizes open tabs.
  */
-export async function createEmptyFile(targetDir: string, name: string): Promise<void> {
-  const path = await join(targetDir, name);
-  await writeTextFile(path, "");
+export async function renamePath(oldPath: string, newPath: string): Promise<void> {
+  await invoke("rename_path", { oldPath, newPath });
+  handleFileRenamed(oldPath, newPath);
+}
+
+/**
+ * Deletes a file or directory and closes any associated open tabs.
+ */
+export async function deletePath(path: string): Promise<void> {
+  await invoke("delete_file_or_folder", { path });
+  handleFileDeleted(path);
+}
+
+/**
+ * Duplicates a file or directory on disk.
+ */
+export async function duplicatePath(srcPath: string): Promise<string> {
+  const newPath = await invoke<string>("duplicate_path", { srcPath });
+  return newPath;
+}
+
+/**
+ * Reveals the target file or directory in native OS file explorer.
+ */
+export async function revealInFinder(path: string): Promise<void> {
+  await invoke("reveal_in_finder", { path });
 }

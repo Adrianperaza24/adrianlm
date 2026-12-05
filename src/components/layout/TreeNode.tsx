@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { FileNode } from "../../store/fileSystemStore";
 import { useFileSystemStore } from "../../store/fileSystemStore";
@@ -7,6 +7,7 @@ import { FileIcon } from "../icons/FileIcon";
 interface TreeNodeProps {
   node: FileNode;
   depth?: number;
+  onContextMenuNode?: (node: FileNode, e: React.MouseEvent) => void;
 }
 
 function splitName(name: string): { stem: string; ext: string } {
@@ -18,7 +19,7 @@ function splitName(name: string): { stem: string; ext: string } {
 const INDENT = 12;
 const BASE_PAD = 8;
 
-export function TreeNode({ node, depth = 0 }: TreeNodeProps) {
+export function TreeNode({ node, depth = 0, onContextMenuNode }: TreeNodeProps) {
   const [isExpanded, setIsExpanded] = useState(false);
   const [children, setChildren] = useState<FileNode[] | null>(null);
   const [isLoading, setIsLoading] = useState(false);
@@ -26,26 +27,61 @@ export function TreeNode({ node, depth = 0 }: TreeNodeProps) {
   const selectedPath = useFileSystemStore((s) => s.selectedPath);
   const setSelectedPath = useFileSystemStore((s) => s.setSelectedPath);
   const openFile = useFileSystemStore((s) => s.openFile);
+  const refreshKey = useFileSystemStore((s) => s.refreshKey);
 
-  const isSelected = !node.isDir && selectedPath === node.path;
+  const isSelected = selectedPath === node.path;
 
-  const handleClick = async () => {
-    if (node.isDir) {
-      if (!isExpanded && children === null) {
-        setIsLoading(true);
-        try {
-          const result = await invoke<FileNode[]>("read_dir", { path: node.path });
-          setChildren(result);
-        } catch (err) {
-          console.error("[TreeNode] Failed to read dir:", err);
+  // React to refreshKey if folder is expanded
+  useEffect(() => {
+    if (node.isDir && isExpanded) {
+      invoke<FileNode[]>("read_dir", { path: node.path })
+        .then(setChildren)
+        .catch((err) => {
+          console.error("[TreeNode] Failed to refresh dir:", err);
           setChildren([]);
-        } finally {
-          setIsLoading(false);
-        }
+        });
+    }
+  }, [refreshKey, isExpanded, node.path]);
+
+  const toggleExpand = async () => {
+    if (!isExpanded && children === null) {
+      setIsLoading(true);
+      try {
+        const result = await invoke<FileNode[]>("read_dir", { path: node.path });
+        setChildren(result);
+      } catch (err) {
+        console.error("[TreeNode] Failed to read dir:", err);
+        setChildren([]);
+      } finally {
+        setIsLoading(false);
       }
-      setIsExpanded((prev) => !prev);
+    }
+    setIsExpanded((prev) => !prev);
+  };
+
+  const handleRowClick = () => {
+    setSelectedPath(node.path, node.isDir);
+  };
+
+  const handleChevronClick = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    toggleExpand();
+  };
+
+  const handleDoubleClick = () => {
+    if (node.isDir) {
+      toggleExpand();
     } else {
-      setSelectedPath(node.path);
+      openFile(node.path);
+    }
+  };
+
+  const handleContextMenu = (e: React.MouseEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setSelectedPath(node.path, node.isDir);
+    if (onContextMenuNode) {
+      onContextMenuNode(node, e);
     }
   };
 
@@ -73,12 +109,13 @@ export function TreeNode({ node, depth = 0 }: TreeNodeProps) {
   return (
     <div>
       <div
-        className={`relative flex items-center gap-1.5 py-[2px] text-xs rounded select-none cursor-pointer ${
-          isSelected ? "bg-hover text-primary" : "hover:bg-hover"
+        className={`relative flex items-center gap-1.5 py-[2px] text-xs rounded select-none cursor-pointer transition-colors ${
+          isSelected ? "bg-hover text-primary font-medium" : "hover:bg-hover"
         }`}
         style={{ paddingLeft: `${rowLeft}px`, paddingRight: "8px" }}
-        onClick={handleClick}
-        onDoubleClick={!node.isDir ? () => openFile(node.path) : undefined}
+        onClick={handleRowClick}
+        onDoubleClick={handleDoubleClick}
+        onContextMenu={handleContextMenu}
         onMouseDown={(e) => e.stopPropagation()}
         draggable={!node.isDir}
         onDragStart={!node.isDir ? handleDragStart : undefined}
@@ -94,7 +131,10 @@ export function TreeNode({ node, depth = 0 }: TreeNodeProps) {
         ))}
 
         {/* Chevron (dirs only) */}
-        <span className="w-3 shrink-0 text-muted text-center">
+        <span
+          className="w-3 shrink-0 text-muted hover:text-primary text-center cursor-pointer"
+          onClick={node.isDir ? handleChevronClick : undefined}
+        >
           {node.isDir ? (isLoading ? "…" : isExpanded ? "▾" : "▸") : null}
         </span>
 
@@ -121,7 +161,12 @@ export function TreeNode({ node, depth = 0 }: TreeNodeProps) {
             </div>
           ) : (
             children.map((child) => (
-              <TreeNode key={child.path} node={child} depth={depth + 1} />
+              <TreeNode
+                key={child.path}
+                node={child}
+                depth={depth + 1}
+                onContextMenuNode={onContextMenuNode}
+              />
             ))
           )}
         </div>
@@ -129,3 +174,4 @@ export function TreeNode({ node, depth = 0 }: TreeNodeProps) {
     </div>
   );
 }
+

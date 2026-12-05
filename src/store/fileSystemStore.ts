@@ -13,9 +13,10 @@ interface FileSystemStore {
   rootPath: string | null;
   rootName: string | null;
   selectedPath: string | null;
+  selectedIsDir: boolean;
   openFolder: () => Promise<void>;
   openFile: (path: string) => void;
-  setSelectedPath: (path: string | null) => void;
+  setSelectedPath: (path: string | null, isDir?: boolean) => void;
   initFromSettings: () => void;
   refreshKey: number;
   triggerRefresh: () => void;
@@ -29,12 +30,13 @@ export const useFileSystemStore = create<FileSystemStore>((set) => ({
   rootPath: null,
   rootName: null,
   selectedPath: null,
+  selectedIsDir: false,
 
   openFolder: async () => {
     try {
       const path = await invoke<string | null>("pick_directory");
       if (!path) return;
-      set({ rootPath: path, rootName: pathToName(path), selectedPath: null });
+      set({ rootPath: path, rootName: pathToName(path), selectedPath: null, selectedIsDir: false });
       useSettingsStore.getState().updateSettings({ lastOpenedPath: path });
     } catch (err) {
       console.error("[FileSystemStore] Failed to open folder:", err);
@@ -43,7 +45,7 @@ export const useFileSystemStore = create<FileSystemStore>((set) => ({
 
   openFile: (path) => routeFile(path),
 
-  setSelectedPath: (path) => set({ selectedPath: path }),
+  setSelectedPath: (path, isDir = false) => set({ selectedPath: path, selectedIsDir: isDir }),
 
   initFromSettings: () => {
     const lastPath = useSettingsStore.getState().settings.lastOpenedPath;

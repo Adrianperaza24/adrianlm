@@ -1,8 +1,13 @@
 import { useState, useEffect, useRef } from "react";
 import { createPortal } from "react-dom";
-import { getTemplates, createFromTemplate, createEmptyFile, createEmptyFolder, type TemplateEntry } from "../../lib/templateEngine";
-import { stat } from "@tauri-apps/plugin-fs";
-import { dirname } from "@tauri-apps/api/path";
+import {
+  getTemplates,
+  createFromTemplate,
+  createEmptyFile,
+  createEmptyFolder,
+  seedDefaultTemplates,
+  type TemplateEntry,
+} from "../../lib/templateEngine";
 import { useFileSystemStore } from "../../store/fileSystemStore";
 
 interface TemplateMenuProps {
@@ -22,6 +27,7 @@ export function TemplateMenu({ isOpen, onClose, anchorRect }: TemplateMenuProps)
   
   const rootPath = useFileSystemStore(s => s.rootPath);
   const selectedPath = useFileSystemStore(s => s.selectedPath);
+  const selectedIsDir = useFileSystemStore(s => s.selectedIsDir);
   const triggerRefresh = useFileSystemStore(s => s.triggerRefresh);
   
   const menuRef = useRef<HTMLDivElement>(null);
@@ -63,16 +69,13 @@ export function TemplateMenu({ isOpen, onClose, anchorRect }: TemplateMenuProps)
   if (!targetDir) return null;
 
   const handleCreate = async () => {
-    if (!inputValue.trim()) return;
+    if (!inputValue.trim() || !rootPath) return;
     try {
-      let actualTargetDir = targetDir;
-      try {
-        const fileInfo = await stat(targetDir);
-        if (fileInfo.isFile) {
-          actualTargetDir = await dirname(targetDir);
-        }
-      } catch (e) {
-        // ignore stat errors
+      let actualTargetDir = rootPath;
+      if (selectedPath) {
+        actualTargetDir = selectedIsDir
+          ? selectedPath
+          : selectedPath.substring(0, selectedPath.lastIndexOf("/")) || rootPath;
       }
 
       if (promptType === "file") {
@@ -102,13 +105,16 @@ export function TemplateMenu({ isOpen, onClose, anchorRect }: TemplateMenuProps)
 
   const menuWidth = 220; // matches min-w-[220px]
   let menuTop = anchorRect.bottom + 4;
-  let menuLeft = anchorRect.left;
+  let menuLeft = anchorRect.right - menuWidth;
 
   // Clamp to window bounds
-  if (menuLeft + menuWidth > window.innerWidth) {
-    menuLeft = window.innerWidth - menuWidth - 8;
-  }
   if (menuLeft < 8) menuLeft = 8;
+  
+  // If the menu goes off the bottom of the screen, open it above the button
+  // assuming roughly 250px max height for the menu
+  if (menuTop + 250 > window.innerHeight) {
+    menuTop = Math.max(8, anchorRect.top - 250 - 4);
+  }
   
   const renderContent = () => {
     if (mode === "prompt") {
@@ -145,7 +151,22 @@ export function TemplateMenu({ isOpen, onClose, anchorRect }: TemplateMenuProps)
             ← Back
           </button>
           {list.length === 0 ? (
-            <div className="px-3 py-2 text-xs text-muted">No templates found.</div>
+            <div className="px-3 py-2 text-xs text-muted flex flex-col gap-1.5">
+              <span>No templates found.</span>
+              <button
+                className="text-xs text-accent hover:underline text-left font-medium"
+                onClick={async () => {
+                  if (rootPath) {
+                    await seedDefaultTemplates(rootPath);
+                    const fresh = await getTemplates(rootPath);
+                    setTemplates(fresh);
+                    triggerRefresh();
+                  }
+                }}
+              >
+                + Seed Starter Templates
+              </button>
+            </div>
           ) : (
             list.map(t => (
               <button 
@@ -195,6 +216,26 @@ export function TemplateMenu({ isOpen, onClose, anchorRect }: TemplateMenuProps)
           >
             ↳ New Folder from Template...
           </button>
+        )}
+
+        {templates.length === 0 && (
+          <>
+            <div className="h-px bg-subtle my-1" />
+            <button 
+              className="w-full text-left px-3 py-1.5 hover:bg-hover hover:text-primary flex items-center gap-2 text-xs text-accent font-medium"
+              onClick={async () => {
+                if (rootPath) {
+                  await seedDefaultTemplates(rootPath);
+                  const fresh = await getTemplates(rootPath);
+                  setTemplates(fresh);
+                  triggerRefresh();
+                  onClose();
+                }
+              }}
+            >
+              ✦ Seed Starter Templates
+            </button>
+          </>
         )}
       </div>
     );

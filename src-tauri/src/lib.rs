@@ -74,6 +74,15 @@ pub fn run() {
             commands::write_file_text,
             commands::create_excalidraw_asset,
             commands::pick_save_path,
+            commands::create_file,
+            commands::create_folder,
+            commands::delete_file_or_folder,
+            commands::rename_path,
+            commands::duplicate_path,
+            commands::reveal_in_finder,
+            commands::seed_default_templates,
+            commands::get_templates,
+            commands::apply_template,
         ])
         .run(tauri::generate_context!())
         .expect("error while running AdrianLM");

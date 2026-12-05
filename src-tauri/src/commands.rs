@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use crate::MediaServerPort;
 
-const ALLOWED_EXTENSIONS: &[&str] = &["md", "excalidraw", "mp4", "mp3", "wav", "pdf"];
+const ALLOWED_EXTENSIONS: &[&str] = &["md", "excalidraw", "mp4", "mp3", "wav", "pdf", "txt"];
 
 /// Tauri managed state: maps absolute file path → child process PID.
 /// Used to cancel running transcription jobs.
@@ -764,3 +764,303 @@ pub fn create_excalidraw_asset(md_path: String, name: String) -> Result<String, 
     let rel = format!("./assets/{}/{}", md_stem, file_name);
     Ok(rel)
 }
+
+#[tauri::command]
+pub fn create_file(path: String, content: String) -> Result<(), String> {
+    let p = std::path::Path::new(&path);
+    if let Some(parent) = p.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("create_file: cannot create parent directory: {}", e))?;
+    }
+    std::fs::write(p, content)
+        .map_err(|e| format!("create_file: cannot write file \"{}\": {}", path, e))
+}
+
+#[tauri::command]
+pub fn create_folder(path: String) -> Result<(), String> {
+    std::fs::create_dir_all(&path)
+        .map_err(|e| format!("create_folder: cannot create folder \"{}\": {}", path, e))
+}
+
+#[tauri::command]
+pub fn delete_file_or_folder(path: String) -> Result<(), String> {
+    let p = std::path::Path::new(&path);
+    if !p.exists() {
+        return Ok(());
+    }
+    if p.is_dir() {
+        std::fs::remove_dir_all(p)
+            .map_err(|e| format!("delete_file_or_folder: cannot remove directory \"{}\": {}", path, e))
+    } else {
+        std::fs::remove_file(p)
+            .map_err(|e| format!("delete_file_or_folder: cannot remove file \"{}\": {}", path, e))
+    }
+}
+
+#[tauri::command]
+pub fn rename_path(old_path: String, new_path: String) -> Result<(), String> {
+    let src = std::path::Path::new(&old_path);
+    let dst = std::path::Path::new(&new_path);
+    if !src.exists() {
+        return Err(format!("rename_path: source \"{}\" does not exist", old_path));
+    }
+    if dst.exists() {
+        return Err(format!("rename_path: destination \"{}\" already exists", new_path));
+    }
+    std::fs::rename(src, dst)
+        .map_err(|e| format!("rename_path: failed to rename \"{}\" to \"{}\": {}", old_path, new_path, e))
+}
+
+fn copy_dir_all(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let ty = entry.file_type()?;
+        let dest_child = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_all(&entry.path(), &dest_child)?;
+        } else {
+            std::fs::copy(entry.path(), dest_child)?;
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn duplicate_path(src_path: String) -> Result<String, String> {
+    let src = std::path::Path::new(&src_path);
+    if !src.exists() {
+        return Err(format!("duplicate_path: source \"{}\" does not exist", src_path));
+    }
+
+    let parent = src.parent().ok_or_else(|| "Cannot get parent directory".to_string())?;
+    let stem = src.file_stem().unwrap_or_default().to_string_lossy();
+    let ext = src.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+
+    let mut candidate_name = format!("{} copy{}", stem, ext);
+    let mut candidate_path = parent.join(&candidate_name);
+    let mut counter = 2;
+    while candidate_path.exists() {
+        candidate_name = format!("{} copy {}{}", stem, counter, ext);
+        candidate_path = parent.join(&candidate_name);
+        counter += 1;
+    }
+
+    if src.is_dir() {
+        copy_dir_all(src, &candidate_path)
+            .map_err(|e| format!("duplicate_path: failed to copy dir: {}", e))?;
+    } else {
+        std::fs::copy(src, &candidate_path)
+            .map_err(|e| format!("duplicate_path: failed to copy file: {}", e))?;
+    }
+
+    Ok(candidate_path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+pub fn reveal_in_finder(path: String) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .args(["-R", &path])
+            .spawn()
+            .map_err(|e| format!("reveal_in_finder failed: {}", e))?;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer")
+            .args([format!("/select,\"{}\"", path)])
+            .spawn()
+            .map_err(|e| format!("reveal_in_finder failed: {}", e))?;
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let p = std::path::Path::new(&path);
+        let target = if p.is_dir() { p } else { p.parent().unwrap_or(p) };
+        std::process::Command::new("xdg-open")
+            .arg(target)
+            .spawn()
+            .map_err(|e| format!("reveal_in_finder failed: {}", e))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn seed_default_templates(root_path: String) -> Result<Vec<String>, String> {
+    let templates_dir = std::path::Path::new(&root_path).join(".templates");
+    std::fs::create_dir_all(&templates_dir)
+        .map_err(|e| format!("Failed to create .templates dir: {}", e))?;
+
+    let mut created = Vec::new();
+
+    // 1. Daily Note.md
+    let daily_note_path = templates_dir.join("Daily Note.md");
+    if !daily_note_path.exists() {
+        let content = "# {{TITLE}}\n\nDate: {{DATE}}\n\n## Goals for Today\n- [ ] \n\n## Notes\n\n";
+        std::fs::write(&daily_note_path, content).map_err(|e| e.to_string())?;
+        created.push("Daily Note.md".to_string());
+    }
+
+    // 2. Blank Note.md
+    let blank_note_path = templates_dir.join("Blank Note.md");
+    if !blank_note_path.exists() {
+        let content = "# {{TITLE}}\n\nCreated: {{DATE}}\n\n";
+        std::fs::write(&blank_note_path, content).map_err(|e| e.to_string())?;
+        created.push("Blank Note.md".to_string());
+    }
+
+    // 3. Excalidraw Canvas.excalidraw
+    let excal_path = templates_dir.join("Excalidraw Canvas.excalidraw");
+    if !excal_path.exists() {
+        let skeleton = serde_json::json!({
+            "type": "excalidraw",
+            "version": 2,
+            "source": "adrianlm",
+            "elements": [],
+            "appState": {
+                "viewBackgroundColor": "#1e1e2e"
+            },
+            "files": {}
+        });
+        let content = serde_json::to_string_pretty(&skeleton).map_err(|e| e.to_string())?;
+        std::fs::write(&excal_path, content).map_err(|e| e.to_string())?;
+        created.push("Excalidraw Canvas.excalidraw".to_string());
+    }
+
+    // 4. Default Folder template
+    let default_folder = templates_dir.join("Default Folder");
+    if !default_folder.exists() {
+        std::fs::create_dir_all(&default_folder).map_err(|e| e.to_string())?;
+        let readme = default_folder.join("README.md");
+        std::fs::write(&readme, "# {{TITLE}}\n\nFolder initialized on {{DATE}}.\n").map_err(|e| e.to_string())?;
+        created.push("Default Folder".to_string());
+    }
+
+    // 5. Course Module template
+    let course_module = templates_dir.join("Course Module");
+    if !course_module.exists() {
+        std::fs::create_dir_all(&course_module).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(course_module.join("assets")).map_err(|e| e.to_string())?;
+        let module_md = course_module.join("{{TITLE}}.md");
+        std::fs::write(&module_md, "# Module: {{TITLE}}\n\nDate: {{DATE}}\n\n## Overview\n\n## Lectures & Notes\n\n").map_err(|e| e.to_string())?;
+        created.push("Course Module".to_string());
+    }
+
+    Ok(created)
+}
+
+#[tauri::command]
+pub fn get_templates(root_path: String) -> Result<Vec<FileNode>, String> {
+    let templates_dir = std::path::Path::new(&root_path).join(".templates");
+    if !templates_dir.exists() {
+        return Ok(Vec::new());
+    }
+    let entries = std::fs::read_dir(&templates_dir).map_err(|e| e.to_string())?;
+    let mut result = Vec::new();
+    for entry in entries.filter_map(|e| e.ok()) {
+        let file_name = entry.file_name().to_string_lossy().to_string();
+        if file_name.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        result.push(FileNode {
+            name: file_name,
+            path: path.to_string_lossy().to_string(),
+            is_dir: path.is_dir(),
+        });
+    }
+    result.sort_by(|a, b| match (a.is_dir, b.is_dir) {
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+        _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+    });
+    Ok(result)
+}
+
+#[tauri::command]
+pub fn apply_template(
+    template_path: String,
+    target_dir: String,
+    provided_name: String,
+    date_str: String,
+    is_dir: bool,
+) -> Result<String, String> {
+    let src = std::path::Path::new(&template_path);
+    let target = std::path::Path::new(&target_dir);
+
+    if !src.exists() {
+        return Err(format!("Template does not exist: {}", template_path));
+    }
+    if !target.exists() {
+        std::fs::create_dir_all(target).map_err(|e| e.to_string())?;
+    }
+
+    if is_dir {
+        let new_dir_path = target.join(&provided_name);
+        copy_template_recursive(src, &new_dir_path, &provided_name, &date_str)?;
+        Ok(new_dir_path.to_string_lossy().to_string())
+    } else {
+        let mut final_name = provided_name.clone();
+        if let Some(ext) = src.extension().map(|e| e.to_string_lossy()) {
+            let ext_str = format!(".{}", ext);
+            if !final_name.ends_with(&ext_str) {
+                final_name = format!("{}{}", final_name, ext_str);
+            }
+        }
+        let new_file_path = target.join(&final_name);
+        copy_template_file(src, &new_file_path, &provided_name, &date_str)?;
+        Ok(new_file_path.to_string_lossy().to_string())
+    }
+}
+
+fn copy_template_recursive(
+    src_dir: &std::path::Path,
+    dest_dir: &std::path::Path,
+    provided_name: &str,
+    date_str: &str,
+) -> Result<(), String> {
+    std::fs::create_dir_all(dest_dir).map_err(|e| e.to_string())?;
+
+    for entry in std::fs::read_dir(src_dir).map_err(|e| e.to_string())?.filter_map(|e| e.ok()) {
+        let file_name = entry.file_name().to_string_lossy().to_string();
+        if file_name.starts_with('.') {
+            continue;
+        }
+
+        let new_name = file_name
+            .replace("{{TITLE}}", provided_name)
+            .replace("{{DATE}}", date_str);
+
+        let src_child = entry.path();
+        let dest_child = dest_dir.join(new_name);
+
+        if src_child.is_dir() {
+            copy_template_recursive(&src_child, &dest_child, provided_name, date_str)?;
+        } else {
+            copy_template_file(&src_child, &dest_child, provided_name, date_str)?;
+        }
+    }
+    Ok(())
+}
+
+fn copy_template_file(
+    src_path: &std::path::Path,
+    dest_path: &std::path::Path,
+    provided_name: &str,
+    date_str: &str,
+) -> Result<(), String> {
+    if let Some(parent) = dest_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+
+    if let Ok(content) = std::fs::read_to_string(src_path) {
+        let processed = content
+            .replace("{{TITLE}}", provided_name)
+            .replace("{{DATE}}", date_str);
+        std::fs::write(dest_path, processed).map_err(|e| e.to_string())?;
+    } else {
+        std::fs::copy(src_path, dest_path).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
