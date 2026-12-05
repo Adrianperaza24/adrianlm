@@ -98,7 +98,7 @@ export function FilePanel() {
         setRootChildren([]);
       });
 
-    getTemplates(rootPath)
+    getTemplates()
       .then(setTemplates)
       .catch(console.error);
   }, [rootPath, refreshKey]);
@@ -262,7 +262,7 @@ export function FilePanel() {
       case "seed-templates":
         if (rootPath) {
           try {
-            await seedDefaultTemplates(rootPath);
+            await seedDefaultTemplates();
             triggerRefresh();
           } catch (err) {
             console.error("[FilePanel] Failed to seed default templates:", err);

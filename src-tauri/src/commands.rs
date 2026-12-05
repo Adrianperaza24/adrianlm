@@ -1,7 +1,15 @@
 use tauri::{Emitter, Manager};
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use crate::MediaServerPort;
+use crate::workspace::{validate_name, PathMode, WorkspaceState};
+
+type Ws<'a> = tauri::State<'a, WorkspaceState>;
+
+fn path_string(p: &Path) -> String {
+    p.to_string_lossy().to_string()
+}
 
 const ALLOWED_EXTENSIONS: &[&str] = &["md", "excalidraw", "mp4", "mp3", "wav", "pdf", "txt"];
 
@@ -17,8 +25,37 @@ pub struct FileNode {
     pub is_dir: bool,
 }
 
+/// Makes `path` the workspace root and opens the asset protocol for it.
+fn activate_root(app: &tauri::AppHandle, ws: &WorkspaceState, path: &Path) -> Result<PathBuf, String> {
+    let root = ws.set_root(path)?;
+    // Asset protocol scope is empty in tauri.conf.json; allow only the root.
+    // Previously opened roots stay allowed until restart (the scope has no revoke
+    // short of `forbid`, which would block reopening that folder).
+    app.asset_protocol_scope()
+        .allow_directory(&root, true)
+        .map_err(|e| format!("Cannot allow asset access for workspace: {}", e))?;
+    Ok(root)
+}
+
 #[tauri::command]
-pub async fn pick_directory(app: tauri::AppHandle) -> Result<Option<String>, String> {
+pub async fn pick_directory(app: tauri::AppHandle, ws: Ws<'_>) -> Result<Option<String>, String> {
+    let picked = pick_directory_dialog(&app).await?;
+    let Some(picked) = picked else { return Ok(None) };
+    let root = activate_root(&app, &ws, Path::new(&picked))?;
+    ws.persist_root()?;
+    Ok(Some(path_string(&root)))
+}
+
+/// Restores the workspace root from `appDataDir/workspace.json` (Rust-owned).
+/// Returns None if no workspace was saved or the folder no longer exists.
+#[tauri::command]
+pub fn restore_workspace(app: tauri::AppHandle, ws: Ws<'_>) -> Result<Option<String>, String> {
+    let Some(root) = ws.restore_root() else { return Ok(None) };
+    let root = activate_root(&app, &ws, &root)?;
+    Ok(Some(path_string(&root)))
+}
+
+async fn pick_directory_dialog(app: &tauri::AppHandle) -> Result<Option<String>, String> {
     use tauri_plugin_dialog::DialogExt;
     use std::sync::mpsc;
 
@@ -44,8 +81,9 @@ pub async fn pick_directory(app: tauri::AppHandle) -> Result<Option<String>, Str
 }
 
 #[tauri::command]
-pub fn read_dir(path: String) -> Result<Vec<FileNode>, String> {
-    let entries = std::fs::read_dir(&path).map_err(|e| e.to_string())?;
+pub fn read_dir(ws: Ws<'_>, path: String) -> Result<Vec<FileNode>, String> {
+    let dir = ws.resolve_in_root(&path, PathMode::Existing)?;
+    let entries = std::fs::read_dir(&dir).map_err(|e| e.to_string())?;
 
     let mut nodes: Vec<FileNode> = entries
         .filter_map(|e| e.ok())
@@ -95,9 +133,10 @@ pub struct TimelineEntry {
 }
 
 #[tauri::command]
-pub fn get_timeline(root: String) -> Result<Vec<TimelineEntry>, String> {
+pub fn get_timeline(ws: Ws<'_>) -> Result<Vec<TimelineEntry>, String> {
+    let root = ws.require_root()?;
     let mut entries = Vec::new();
-    collect_timeline(&std::path::Path::new(&root), &mut entries);
+    collect_timeline(&root, &mut entries);
     entries.sort_by(|a, b| b.modified_secs.cmp(&a.modified_secs));
     entries.truncate(100);
     Ok(entries)
@@ -114,7 +153,13 @@ fn collect_timeline(dir: &std::path::Path, out: &mut Vec<TimelineEntry>) {
             continue;
         }
 
-        if path.is_dir() {
+        // Do not follow symlinks: they may lead outside the workspace root.
+        let Ok(file_type) = entry.file_type() else { continue };
+        if file_type.is_symlink() {
+            continue;
+        }
+
+        if file_type.is_dir() {
             collect_timeline(&path, out);
         } else {
             let ext = path
@@ -145,7 +190,8 @@ fn collect_timeline(dir: &std::path::Path, out: &mut Vec<TimelineEntry>) {
 
 /// Returns the mtime of a single file as a Unix timestamp (seconds).
 #[tauri::command]
-pub fn get_file_mtime(path: String) -> Result<i64, String> {
+pub fn get_file_mtime(ws: Ws<'_>, path: String) -> Result<i64, String> {
+    let path = ws.resolve_in_root(&path, PathMode::Existing)?;
     std::fs::metadata(&path)
         .map_err(|e| e.to_string())?
         .modified()
@@ -214,30 +260,37 @@ pub fn get_platform() -> &'static str {
 /// Returns the companion .transcription.json path for a given media file.
 /// e.g. "/foo/lecture.mp4" → "/foo/lecture.transcription.json"
 #[tauri::command]
-pub fn get_transcript_path(file_path: String) -> String {
-    let p = std::path::Path::new(&file_path);
-    let stem = p.file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_default();
-    let dir = p.parent().map(|d| d.to_string_lossy().to_string()).unwrap_or_default();
-    format!("{}/{}.transcription.json", dir, stem)
+pub fn get_transcript_path(ws: Ws<'_>, file_path: String) -> Result<String, String> {
+    let media = ws.resolve_in_root(&file_path, PathMode::Existing)?;
+    let out = ws.resolve_in_root(transcript_path_for(&media)?, PathMode::New)?;
+    Ok(path_string(&out))
+}
+
+fn transcript_path_for(media: &Path) -> Result<PathBuf, String> {
+    let stem = media
+        .file_stem()
+        .ok_or_else(|| format!("No file name in \"{}\"", media.display()))?
+        .to_string_lossy();
+    Ok(media.with_file_name(format!("{}.transcription.json", stem)))
 }
 
 /// Reads the companion .transcription.json for a media file.
 #[tauri::command]
-pub fn read_transcript(file_path: String) -> Result<serde_json::Value, String> {
-    let out_path = get_transcript_path(file_path);
+pub fn read_transcript(ws: Ws<'_>, file_path: String) -> Result<serde_json::Value, String> {
+    let media = ws.resolve_in_root(&file_path, PathMode::Existing)?;
+    let out_path = ws.resolve_in_root(transcript_path_for(&media)?, PathMode::Existing)?;
     let raw = std::fs::read_to_string(&out_path)
-        .map_err(|e| format!("Cannot read {}: {}", out_path, e))?;
+        .map_err(|e| format!("Cannot read {}: {}", out_path.display(), e))?;
     serde_json::from_str(&raw).map_err(|e| e.to_string())
 }
 
 /// Writes (overwrites) the companion .transcription.json for a media file.
 #[tauri::command]
-pub fn save_transcript(file_path: String, data: serde_json::Value) -> Result<(), String> {
-    let out_path = get_transcript_path(file_path);
+pub fn save_transcript(ws: Ws<'_>, file_path: String, data: serde_json::Value) -> Result<(), String> {
+    let media = ws.resolve_in_root(&file_path, PathMode::Existing)?;
+    let out_path = ws.resolve_in_root(transcript_path_for(&media)?, PathMode::New)?;
     let pretty = serde_json::to_string_pretty(&data).map_err(|e| e.to_string())?;
-    std::fs::write(&out_path, pretty).map_err(|e| format!("Cannot write {}: {}", out_path, e))
+    std::fs::write(&out_path, pretty).map_err(|e| format!("Cannot write {}: {}", out_path.display(), e))
 }
 
 /// Spawns the Python transcription sidecar and streams NDJSON progress events
@@ -491,6 +544,7 @@ pub async fn setup_python_env(app: tauri::AppHandle) -> Result<(), String> {
 pub async fn transcribe_file(
     app: tauri::AppHandle,
     state: tauri::State<'_, TranscriptionJobs>,
+    ws: Ws<'_>,
     file_path: String,
     model: Option<String>,
     language: Option<String>,
@@ -498,6 +552,10 @@ pub async fn transcribe_file(
     hf_token: Option<String>,
     python_path: Option<String>,
 ) -> Result<(), String> {
+    // The sidecar reads this file and writes its .transcription.json next to it,
+    // so both must lie in the workspace.
+    let input = ws.resolve_in_root(&file_path, PathMode::Existing)?;
+    ws.resolve_in_root(transcript_path_for(&input)?, PathMode::New)?;
     let script = format!("{}/../sidecar/transcriber.py", env!("CARGO_MANIFEST_DIR"));
     let model_name = model.unwrap_or_else(|| "large-v3-turbo".to_string());
     let app_data_dir = app.path().app_data_dir().ok();
@@ -508,8 +566,10 @@ pub async fn transcribe_file(
 
     tauri::async_runtime::spawn(async move {
         let mut cmd = std::process::Command::new(&python);
+        // `fp` (frontend string) stays the job key and event id; the sidecar
+        // gets the canonical, guarded path.
         cmd.arg(&script)
-            .arg("--file").arg(&fp)
+            .arg("--file").arg(&input)
             .arg("--model").arg(&model_name)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null());
@@ -668,9 +728,13 @@ pub fn get_media_server_port(state: tauri::State<'_, MediaServerPort>) -> u16 {
 
 /// Shows a native "Save File" dialog and returns the chosen path, or None if
 /// the user cancels. Used by the notebook export feature.
+///
+/// The chosen path is recorded as a one-shot write grant, so `write_file_text`
+/// may write it once even if it lies outside the workspace.
 #[tauri::command]
 pub async fn pick_save_path(
     app: tauri::AppHandle,
+    ws: Ws<'_>,
     title: String,
     default_name: String,
 ) -> Result<Option<String>, String> {
@@ -687,33 +751,40 @@ pub async fn pick_save_path(
             let _ = tx.send(result);
         });
 
-    tauri::async_runtime::spawn_blocking(move || {
+    let picked = tauri::async_runtime::spawn_blocking(move || {
         rx.recv()
             .map(|p| p.map(|f| f.to_string()))
             .map_err(|e| e.to_string())
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())??;
+
+    let Some(picked) = picked else { return Ok(None) };
+    let granted = ws.add_write_grant(Path::new(&picked))?;
+    Ok(Some(path_string(&granted)))
 }
 
 /// Reads any text file from the filesystem and returns its contents.
 /// Used by NotebookTab (markdown) and ExcalidrawSnippet / ExcalidrawTab (JSON).
 #[tauri::command]
-pub fn read_file_text(path: String) -> Result<String, String> {
-    std::fs::read_to_string(&path)
+pub fn read_file_text(ws: Ws<'_>, path: String) -> Result<String, String> {
+    let resolved = ws.resolve_in_root(&path, PathMode::Existing)?;
+    std::fs::read_to_string(&resolved)
         .map_err(|e| format!("read_file_text: cannot read \"{}\": {}", path, e))
 }
 
 /// Writes (overwrites) any text file on the filesystem.
 /// Used for markdown auto-save and Excalidraw diagram auto-save.
+/// Outside the workspace only with a one-shot grant from `pick_save_path`.
 #[tauri::command]
-pub fn write_file_text(path: String, content: String) -> Result<(), String> {
+pub fn write_file_text(ws: Ws<'_>, path: String, content: String) -> Result<(), String> {
+    let resolved = ws.resolve_in_root(&path, PathMode::GrantedWrite)?;
     // Ensure parent directory exists before writing
-    if let Some(parent) = std::path::Path::new(&path).parent() {
+    if let Some(parent) = resolved.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("write_file_text: cannot create dirs for \"{}\": {}", path, e))?;
     }
-    std::fs::write(&path, content)
+    std::fs::write(&resolved, content)
         .map_err(|e| format!("write_file_text: cannot write \"{}\": {}", path, e))
 }
 
@@ -728,20 +799,25 @@ pub fn write_file_text(path: String, content: String) -> Result<(), String> {
 /// Returns the **relative** path from the markdown file's directory, e.g.:
 ///   "./assets/lecture-01/abc123.excalidraw"
 #[tauri::command]
-pub fn create_excalidraw_asset(md_path: String, name: String) -> Result<String, String> {
-    let md = std::path::Path::new(&md_path);
+pub fn create_excalidraw_asset(ws: Ws<'_>, md_path: String, name: String) -> Result<String, String> {
+    validate_name(&name)?;
+    let md = ws.resolve_in_root(&md_path, PathMode::Existing)?;
     let md_dir = md.parent()
         .ok_or_else(|| format!("create_excalidraw_asset: cannot get parent of \"{}\"", md_path))?;
     let md_stem = md.file_stem()
         .ok_or_else(|| format!("create_excalidraw_asset: cannot get stem of \"{}\"", md_path))?
-        .to_string_lossy();
-
-    let asset_dir = md_dir.join("assets").join(md_stem.as_ref());
-    std::fs::create_dir_all(&asset_dir)
-        .map_err(|e| format!("create_excalidraw_asset: cannot create asset dir: {}", e))?;
+        .to_string_lossy()
+        .to_string();
 
     let file_name = format!("{}.excalidraw", name);
-    let abs_path = asset_dir.join(&file_name);
+    let abs_path = ws.resolve_in_root(
+        md_dir.join("assets").join(&md_stem).join(&file_name),
+        PathMode::New,
+    )?;
+    if let Some(asset_dir) = abs_path.parent() {
+        std::fs::create_dir_all(asset_dir)
+            .map_err(|e| format!("create_excalidraw_asset: cannot create asset dir: {}", e))?;
+    }
 
     // Minimal valid Excalidraw JSON — dark background matches Catppuccin Mocha base
     let skeleton = serde_json::json!({
@@ -766,56 +842,64 @@ pub fn create_excalidraw_asset(md_path: String, name: String) -> Result<String, 
 }
 
 #[tauri::command]
-pub fn create_file(path: String, content: String) -> Result<(), String> {
-    let p = std::path::Path::new(&path);
+pub fn create_file(ws: Ws<'_>, path: String, content: String) -> Result<(), String> {
+    let p = ws.resolve_in_root(&path, PathMode::New)?;
     if let Some(parent) = p.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("create_file: cannot create parent directory: {}", e))?;
     }
-    std::fs::write(p, content)
+    std::fs::write(&p, content)
         .map_err(|e| format!("create_file: cannot write file \"{}\": {}", path, e))
 }
 
 #[tauri::command]
-pub fn create_folder(path: String) -> Result<(), String> {
-    std::fs::create_dir_all(&path)
+pub fn create_folder(ws: Ws<'_>, path: String) -> Result<(), String> {
+    let p = ws.resolve_in_root(&path, PathMode::New)?;
+    std::fs::create_dir_all(&p)
         .map_err(|e| format!("create_folder: cannot create folder \"{}\": {}", path, e))
 }
 
+/// Deletes the entry itself; a symlink is removed, never its target.
+/// The workspace root and appDataDir themselves cannot be deleted.
 #[tauri::command]
-pub fn delete_file_or_folder(path: String) -> Result<(), String> {
-    let p = std::path::Path::new(&path);
-    if !p.exists() {
-        return Ok(());
-    }
-    if p.is_dir() {
-        std::fs::remove_dir_all(p)
+pub fn delete_file_or_folder(ws: Ws<'_>, path: String) -> Result<(), String> {
+    let p = match ws.resolve_in_root(&path, PathMode::ExistingNoFollow) {
+        Ok(p) => p,
+        Err(crate::workspace::PathError::NotFound(_)) => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    let meta = std::fs::symlink_metadata(&p)
+        .map_err(|e| format!("delete_file_or_folder: cannot stat \"{}\": {}", path, e))?;
+    if meta.is_dir() {
+        std::fs::remove_dir_all(&p)
             .map_err(|e| format!("delete_file_or_folder: cannot remove directory \"{}\": {}", path, e))
     } else {
-        std::fs::remove_file(p)
+        std::fs::remove_file(&p)
             .map_err(|e| format!("delete_file_or_folder: cannot remove file \"{}\": {}", path, e))
     }
 }
 
 #[tauri::command]
-pub fn rename_path(old_path: String, new_path: String) -> Result<(), String> {
-    let src = std::path::Path::new(&old_path);
-    let dst = std::path::Path::new(&new_path);
-    if !src.exists() {
-        return Err(format!("rename_path: source \"{}\" does not exist", old_path));
-    }
-    if dst.exists() {
+pub fn rename_path(ws: Ws<'_>, old_path: String, new_path: String) -> Result<(), String> {
+    let src = ws.resolve_in_root(&old_path, PathMode::ExistingNoFollow)?;
+    let dst = ws.resolve_in_root(&new_path, PathMode::New)?;
+    if std::fs::symlink_metadata(&dst).is_ok() {
         return Err(format!("rename_path: destination \"{}\" already exists", new_path));
     }
-    std::fs::rename(src, dst)
+    std::fs::rename(&src, &dst)
         .map_err(|e| format!("rename_path: failed to rename \"{}\" to \"{}\": {}", old_path, new_path, e))
 }
 
-fn copy_dir_all(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+/// Recursive copy. Symlinks are skipped so a copy never pulls in content from
+/// outside the workspace.
+fn copy_dir_all(src: &Path, dst: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dst)?;
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
         let ty = entry.file_type()?;
+        if ty.is_symlink() {
+            continue;
+        }
         let dest_child = dst.join(entry.file_name());
         if ty.is_dir() {
             copy_dir_all(&entry.path(), &dest_child)?;
@@ -827,38 +911,40 @@ fn copy_dir_all(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result
 }
 
 #[tauri::command]
-pub fn duplicate_path(src_path: String) -> Result<String, String> {
-    let src = std::path::Path::new(&src_path);
-    if !src.exists() {
-        return Err(format!("duplicate_path: source \"{}\" does not exist", src_path));
-    }
+pub fn duplicate_path(ws: Ws<'_>, src_path: String) -> Result<String, String> {
+    // `entry` locates the copy (next to the entry itself, even if it is a link);
+    // `src` is the guarded content that gets copied.
+    let entry = ws.resolve_in_root(&src_path, PathMode::ExistingNoFollow)?;
+    let src = ws.resolve_in_root(&src_path, PathMode::Existing)?;
 
-    let parent = src.parent().ok_or_else(|| "Cannot get parent directory".to_string())?;
-    let stem = src.file_stem().unwrap_or_default().to_string_lossy();
-    let ext = src.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    let parent = entry.parent().ok_or_else(|| "Cannot get parent directory".to_string())?;
+    let stem = entry.file_stem().unwrap_or_default().to_string_lossy();
+    let ext = entry.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
 
     let mut candidate_name = format!("{} copy{}", stem, ext);
     let mut candidate_path = parent.join(&candidate_name);
     let mut counter = 2;
-    while candidate_path.exists() {
+    while std::fs::symlink_metadata(&candidate_path).is_ok() {
         candidate_name = format!("{} copy {}{}", stem, counter, ext);
         candidate_path = parent.join(&candidate_name);
         counter += 1;
     }
+    let candidate_path = ws.resolve_in_root(&candidate_path, PathMode::New)?;
 
     if src.is_dir() {
-        copy_dir_all(src, &candidate_path)
+        copy_dir_all(&src, &candidate_path)
             .map_err(|e| format!("duplicate_path: failed to copy dir: {}", e))?;
     } else {
-        std::fs::copy(src, &candidate_path)
+        std::fs::copy(&src, &candidate_path)
             .map_err(|e| format!("duplicate_path: failed to copy file: {}", e))?;
     }
 
-    Ok(candidate_path.to_string_lossy().to_string())
+    Ok(path_string(&candidate_path))
 }
 
 #[tauri::command]
-pub fn reveal_in_finder(path: String) -> Result<(), String> {
+pub fn reveal_in_finder(ws: Ws<'_>, path: String) -> Result<(), String> {
+    let path = path_string(&ws.resolve_in_root(&path, PathMode::Existing)?);
     #[cfg(target_os = "macos")]
     {
         std::process::Command::new("open")
@@ -885,9 +971,15 @@ pub fn reveal_in_finder(path: String) -> Result<(), String> {
     Ok(())
 }
 
+/// `<root>/.templates`, guarded (it may not be a symlink leading outside).
+fn templates_dir(ws: &WorkspaceState) -> Result<PathBuf, String> {
+    let root = ws.require_root()?;
+    Ok(ws.resolve_in_root(root.join(".templates"), PathMode::New)?)
+}
+
 #[tauri::command]
-pub fn seed_default_templates(root_path: String) -> Result<Vec<String>, String> {
-    let templates_dir = std::path::Path::new(&root_path).join(".templates");
+pub fn seed_default_templates(ws: Ws<'_>) -> Result<Vec<String>, String> {
+    let templates_dir = templates_dir(&ws)?;
     std::fs::create_dir_all(&templates_dir)
         .map_err(|e| format!("Failed to create .templates dir: {}", e))?;
 
@@ -950,8 +1042,8 @@ pub fn seed_default_templates(root_path: String) -> Result<Vec<String>, String> 
 }
 
 #[tauri::command]
-pub fn get_templates(root_path: String) -> Result<Vec<FileNode>, String> {
-    let templates_dir = std::path::Path::new(&root_path).join(".templates");
+pub fn get_templates(ws: Ws<'_>) -> Result<Vec<FileNode>, String> {
+    let templates_dir = templates_dir(&ws)?;
     if !templates_dir.exists() {
         return Ok(Vec::new());
     }
@@ -965,7 +1057,7 @@ pub fn get_templates(root_path: String) -> Result<Vec<FileNode>, String> {
         let path = entry.path();
         result.push(FileNode {
             name: file_name,
-            path: path.to_string_lossy().to_string(),
+            path: path_string(&path),
             is_dir: path.is_dir(),
         });
     }
@@ -979,26 +1071,31 @@ pub fn get_templates(root_path: String) -> Result<Vec<FileNode>, String> {
 
 #[tauri::command]
 pub fn apply_template(
+    ws: Ws<'_>,
     template_path: String,
     target_dir: String,
     provided_name: String,
     date_str: String,
     is_dir: bool,
 ) -> Result<String, String> {
-    let src = std::path::Path::new(&template_path);
-    let target = std::path::Path::new(&target_dir);
+    // Both strings are substituted into file names below.
+    validate_name(&provided_name)?;
+    validate_name(&date_str)?;
 
-    if !src.exists() {
-        return Err(format!("Template does not exist: {}", template_path));
+    let templates = templates_dir(&ws)?;
+    let src = ws.resolve_in_root(&template_path, PathMode::Existing)?;
+    if !src.starts_with(&templates) {
+        return Err(format!("Template is not in the workspace .templates folder: {}", template_path));
     }
+    let target = ws.resolve_in_root(&target_dir, PathMode::New)?;
     if !target.exists() {
-        std::fs::create_dir_all(target).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
     }
 
     if is_dir {
-        let new_dir_path = target.join(&provided_name);
-        copy_template_recursive(src, &new_dir_path, &provided_name, &date_str)?;
-        Ok(new_dir_path.to_string_lossy().to_string())
+        let new_dir_path = ws.resolve_in_root(target.join(&provided_name), PathMode::New)?;
+        copy_template_recursive(&src, &new_dir_path, &provided_name, &date_str)?;
+        Ok(path_string(&new_dir_path))
     } else {
         let mut final_name = provided_name.clone();
         if let Some(ext) = src.extension().map(|e| e.to_string_lossy()) {
@@ -1007,15 +1104,17 @@ pub fn apply_template(
                 final_name = format!("{}{}", final_name, ext_str);
             }
         }
-        let new_file_path = target.join(&final_name);
-        copy_template_file(src, &new_file_path, &provided_name, &date_str)?;
-        Ok(new_file_path.to_string_lossy().to_string())
+        let new_file_path = ws.resolve_in_root(target.join(&final_name), PathMode::New)?;
+        copy_template_file(&src, &new_file_path, &provided_name, &date_str)?;
+        Ok(path_string(&new_file_path))
     }
 }
 
+/// `provided_name` and `date_str` are validated single names, so the
+/// substituted child names cannot contain separators. Symlinks are skipped.
 fn copy_template_recursive(
-    src_dir: &std::path::Path,
-    dest_dir: &std::path::Path,
+    src_dir: &Path,
+    dest_dir: &Path,
     provided_name: &str,
     date_str: &str,
 ) -> Result<(), String> {
@@ -1026,6 +1125,10 @@ fn copy_template_recursive(
         if file_name.starts_with('.') {
             continue;
         }
+        let Ok(file_type) = entry.file_type() else { continue };
+        if file_type.is_symlink() {
+            continue;
+        }
 
         let new_name = file_name
             .replace("{{TITLE}}", provided_name)
@@ -1034,7 +1137,7 @@ fn copy_template_recursive(
         let src_child = entry.path();
         let dest_child = dest_dir.join(new_name);
 
-        if src_child.is_dir() {
+        if file_type.is_dir() {
             copy_template_recursive(&src_child, &dest_child, provided_name, date_str)?;
         } else {
             copy_template_file(&src_child, &dest_child, provided_name, date_str)?;
@@ -1044,8 +1147,8 @@ fn copy_template_recursive(
 }
 
 fn copy_template_file(
-    src_path: &std::path::Path,
-    dest_path: &std::path::Path,
+    src_path: &Path,
+    dest_path: &Path,
     provided_name: &str,
     date_str: &str,
 ) -> Result<(), String> {
@@ -1063,4 +1166,3 @@ fn copy_template_file(
     }
     Ok(())
 }
-

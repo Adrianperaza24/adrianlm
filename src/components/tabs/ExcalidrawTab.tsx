@@ -21,7 +21,6 @@ type ExcalidrawData = {
 import { useFileSystemStore } from "../../store/fileSystemStore";
 
 import { join } from "@tauri-apps/api/path";
-import { exists, readTextFile } from "@tauri-apps/plugin-fs";
 
 export function ExcalidrawTab({ node }: Props) {
   const filePath: string = node.getConfig()?.filePath ?? "";
@@ -98,9 +97,11 @@ export function ExcalidrawTab({ node }: Props) {
           if (rootPath) {
             try {
               const configPath = await join(rootPath, ".excalidraw-drop.json");
-              const configExists = await exists(configPath);
-              if (configExists) {
-                const configContent = await readTextFile(configPath);
+              // Read via the guarded Rust command; plugin-fs is scoped to $APPDATA.
+              // A missing config file is the normal case and yields null.
+              const configContent = await invoke<string>("read_file_text", { path: configPath })
+                .catch(() => null);
+              if (configContent !== null) {
                 const parsed = JSON.parse(configContent);
                 if (parsed.md) {
                   if (parsed.md.rectangle) mdConfig.rectangle = { ...mdConfig.rectangle, ...parsed.md.rectangle };

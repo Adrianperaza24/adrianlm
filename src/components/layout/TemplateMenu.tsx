@@ -38,7 +38,7 @@ export function TemplateMenu({ isOpen, onClose, anchorRect }: TemplateMenuProps)
       setMode("main");
       setInputValue("");
       if (rootPath) {
-        getTemplates(rootPath).then(setTemplates).catch(console.error);
+        getTemplates().then(setTemplates).catch(console.error);
       }
     }
   }, [isOpen, rootPath]);
@@ -157,8 +157,8 @@ export function TemplateMenu({ isOpen, onClose, anchorRect }: TemplateMenuProps)
                 className="text-xs text-accent hover:underline text-left font-medium"
                 onClick={async () => {
                   if (rootPath) {
-                    await seedDefaultTemplates(rootPath);
-                    const fresh = await getTemplates(rootPath);
+                    await seedDefaultTemplates();
+                    const fresh = await getTemplates();
                     setTemplates(fresh);
                     triggerRefresh();
                   }
@@ -225,8 +225,8 @@ export function TemplateMenu({ isOpen, onClose, anchorRect }: TemplateMenuProps)
               className="w-full text-left px-3 py-1.5 hover:bg-hover hover:text-primary flex items-center gap-2 text-xs text-accent font-medium"
               onClick={async () => {
                 if (rootPath) {
-                  await seedDefaultTemplates(rootPath);
-                  const fresh = await getTemplates(rootPath);
+                  await seedDefaultTemplates();
+                  const fresh = await getTemplates();
                   setTemplates(fresh);
                   triggerRefresh();
                   onClose();

@@ -9,11 +9,12 @@ export interface TemplateEntry {
 }
 
 /**
- * Lists all templates available in the `.templates` directory at the root workspace.
+ * Lists all templates available in the `.templates` directory of the open workspace.
+ * The workspace root is owned by Rust; no root is passed from the frontend.
  */
-export async function getTemplates(rootPath: string): Promise<TemplateEntry[]> {
+export async function getTemplates(): Promise<TemplateEntry[]> {
   try {
-    const entries = await invoke<TemplateEntry[]>("get_templates", { rootPath });
+    const entries = await invoke<TemplateEntry[]>("get_templates");
     return entries;
   } catch (err) {
     console.error("[TemplateEngine] Failed to get templates:", err);
@@ -24,9 +25,9 @@ export async function getTemplates(rootPath: string): Promise<TemplateEntry[]> {
 /**
  * Seeds starter templates into the workspace's `.templates` directory if not present.
  */
-export async function seedDefaultTemplates(rootPath: string): Promise<string[]> {
+export async function seedDefaultTemplates(): Promise<string[]> {
   try {
-    const created = await invoke<string[]>("seed_default_templates", { rootPath });
+    const created = await invoke<string[]>("seed_default_templates");
     return created;
   } catch (err) {
     console.error("[TemplateEngine] Failed to seed default templates:", err);

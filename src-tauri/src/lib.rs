@@ -2,6 +2,7 @@ use tauri::Manager;
 
 mod commands;
 mod media_server;
+mod workspace;
 
 /// Managed state: port the media HTTP server is listening on.
 pub struct MediaServerPort(pub u16);
@@ -28,6 +29,12 @@ pub fn run() {
                 std::fs::create_dir_all(&app_data_dir)
                     .expect("Failed to create appDataDir");
             }
+
+            // Workspace path guard (S3). Root starts unset; set by
+            // pick_directory / restore_workspace only.
+            let workspace = workspace::WorkspaceState::new(&app_data_dir)
+                .expect("Failed to initialise workspace state");
+            app.manage(workspace);
 
             let layout_path = app_data_dir.join("layout.json");
             if !layout_path.exists() {
@@ -58,6 +65,7 @@ pub fn run() {
             commands::get_keybindings_path,
             commands::get_platform,
             commands::pick_directory,
+            commands::restore_workspace,
             commands::read_dir,
             commands::get_timeline,
             commands::get_file_mtime,

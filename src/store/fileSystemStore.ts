@@ -17,7 +17,7 @@ interface FileSystemStore {
   openFolder: () => Promise<void>;
   openFile: (path: string) => void;
   setSelectedPath: (path: string | null, isDir?: boolean) => void;
-  initFromSettings: () => void;
+  initFromSettings: () => Promise<void>;
   refreshKey: number;
   triggerRefresh: () => void;
 }
@@ -34,9 +34,12 @@ export const useFileSystemStore = create<FileSystemStore>((set) => ({
 
   openFolder: async () => {
     try {
+      // Rust sets the workspace root, persists it to workspace.json and returns
+      // the canonical path.
       const path = await invoke<string | null>("pick_directory");
       if (!path) return;
       set({ rootPath: path, rootName: pathToName(path), selectedPath: null, selectedIsDir: false });
+      // Informational only; not used to restore the workspace.
       useSettingsStore.getState().updateSettings({ lastOpenedPath: path });
     } catch (err) {
       console.error("[FileSystemStore] Failed to open folder:", err);
@@ -47,10 +50,15 @@ export const useFileSystemStore = create<FileSystemStore>((set) => ({
 
   setSelectedPath: (path, isDir = false) => set({ selectedPath: path, selectedIsDir: isDir }),
 
-  initFromSettings: () => {
-    const lastPath = useSettingsStore.getState().settings.lastOpenedPath;
-    if (lastPath) {
-      set({ rootPath: lastPath, rootName: pathToName(lastPath) });
+  initFromSettings: async () => {
+    // Source of truth is the Rust-owned workspace.json, not settings.lastOpenedPath.
+    try {
+      const root = await invoke<string | null>("restore_workspace");
+      if (root) {
+        set({ rootPath: root, rootName: pathToName(root) });
+      }
+    } catch (err) {
+      console.error("[FileSystemStore] Failed to restore workspace:", err);
     }
   },
 
