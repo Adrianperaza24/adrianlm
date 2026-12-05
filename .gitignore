@@ -26,3 +26,13 @@ Thumbs.db
 # Documentation
 *.md
 !README.md
+!/AdrianLM_*.md
+
+# User Templates
+.templates/
+.excalidraw-drop.json
+
+# Local scratch / reference (kept on disk, not tracked)
+sampleFlex/
+recovery.json
+.backup/
