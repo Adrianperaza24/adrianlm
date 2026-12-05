@@ -18,8 +18,15 @@ type ExcalidrawData = {
   files?: BinaryFiles;
 };
 
+import { useFileSystemStore } from "../../store/fileSystemStore";
+
+import { join } from "@tauri-apps/api/path";
+import { exists, readTextFile } from "@tauri-apps/plugin-fs";
+
 export function ExcalidrawTab({ node }: Props) {
   const filePath: string = node.getConfig()?.filePath ?? "";
+  const rootPath = useFileSystemStore(s => s.rootPath);
+  const openFile = useFileSystemStore(s => s.openFile);
 
   const [data, setData] = useState<ExcalidrawData | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -37,7 +44,7 @@ export function ExcalidrawTab({ node }: Props) {
   useEffect(() => {
     if (!excalidrawAPI) return;
 
-    const handleCustomDrop = (e: Event) => {
+    const handleCustomDrop = async (e: Event) => {
       const customEvent = e as CustomEvent;
       const { path, name, clientX, clientY } = customEvent.detail;
       
@@ -59,42 +66,74 @@ export function ExcalidrawTab({ node }: Props) {
         const appState = excalidrawAPI.getAppState();
         const dropX = clientX - rect.left;
         const dropY = clientY - rect.top;
-        const sceneX = (dropX - appState.scrollX) / appState.zoom.value;
-        const sceneY = (dropY - appState.scrollY) / appState.zoom.value;
+        const sceneX = (dropX / appState.zoom.value) - appState.scrollX;
+        const sceneY = (dropY / appState.zoom.value) - appState.scrollY;
 
         if (isMd) {
           const rectId = `md-${Date.now()}`;
           const textId = `md-text-${Date.now()}`;
+          
+          let mdConfig = {
+            rectangle: {
+              width: 180,
+              height: 40,
+              strokeColor: "#000000",
+              backgroundColor: "transparent",
+              fillStyle: "hachure",
+              strokeWidth: 1,
+              strokeStyle: "solid",
+              roughness: 0,
+              opacity: 100,
+              roundness: { type: 3 }
+            } as any,
+            text: {
+              fontSize: 16,
+              fontFamily: 1,
+              textAlign: "center",
+              verticalAlign: "middle",
+              strokeColor: "#000000"
+            } as any
+          };
+
+          if (rootPath) {
+            try {
+              const configPath = await join(rootPath, ".excalidraw-drop.json");
+              const configExists = await exists(configPath);
+              if (configExists) {
+                const configContent = await readTextFile(configPath);
+                const parsed = JSON.parse(configContent);
+                if (parsed.md) {
+                  if (parsed.md.rectangle) mdConfig.rectangle = { ...mdConfig.rectangle, ...parsed.md.rectangle };
+                  if (parsed.md.text) mdConfig.text = { ...mdConfig.text, ...parsed.md.text };
+                }
+              }
+            } catch (err) {
+              console.error("[ExcalidrawTab] Failed to read .excalidraw-drop.json", err);
+            }
+          }
+
+          // Remove width and height from text config if it's there so Excalidraw auto-sizes
+          const { width, height, ...textConfigWithoutSize } = mdConfig.text;
+
           const newElements = convertToExcalidrawElements([
             {
               type: "rectangle",
               x: sceneX,
               y: sceneY,
-              width: 200,
-              height: 60,
-              strokeColor: "#c92a2a",
-              backgroundColor: "#fff5f5",
-              fillStyle: "solid",
-              strokeWidth: 1,
-              strokeStyle: "solid",
-              roughness: 0,
-              opacity: 100,
-              roundness: { type: 3 },
               boundElements: [{ type: "text", id: textId }],
               link: path,
               id: rectId,
+              ...mdConfig.rectangle
             },
             {
               type: "text",
               x: sceneX + 10,
-              y: sceneY + 20,
+              y: sceneY + 10,
               text: name,
-              fontSize: 16,
-              fontFamily: 1,
-              textAlign: "center",
-              verticalAlign: "middle",
+              baseline: 15,
               containerId: rectId,
               id: textId,
+              ...textConfigWithoutSize
             }
           ]);
           excalidrawAPI.updateScene({
@@ -222,11 +261,11 @@ export function ExcalidrawTab({ node }: Props) {
       }
     };
 
-    window.addEventListener("excalidraw-custom-drop", handleCustomDrop);
+    window.addEventListener("excalidraw-custom-drop", handleCustomDrop as EventListener);
     return () => {
-      window.removeEventListener("excalidraw-custom-drop", handleCustomDrop);
+      window.removeEventListener("excalidraw-custom-drop", handleCustomDrop as EventListener);
     };
-  }, [excalidrawAPI]);
+  }, [excalidrawAPI, rootPath]);
 
   function handleChange(
     elements: ExcalidrawElements,
@@ -287,6 +326,12 @@ export function ExcalidrawTab({ node }: Props) {
         }}
         onChange={handleChange}
         theme="dark"
+        onLinkOpen={(element, event) => {
+          if (element.link) {
+            event.detail.nativeEvent.preventDefault();
+            openFile(element.link);
+          }
+        }}
       />
     </div>
   );
