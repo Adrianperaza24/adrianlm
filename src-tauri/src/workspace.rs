@@ -157,12 +157,16 @@ fn canonicalize_new(path: &Path) -> Result<PathBuf, PathError> {
     Err(PathError::NotFound(path.to_path_buf()))
 }
 
+/// Cloning is cheap and yields a handle to the same state: the root and the
+/// write grants are shared, so the media server (S2) sees root changes made by
+/// `pick_directory` / `restore_workspace`.
+#[derive(Clone)]
 pub struct WorkspaceState {
     root: SharedRoot,
     /// Canonical `appDataDir`.
     app_data_dir: PathBuf,
     /// Canonical paths chosen in the save dialog, each usable for one write.
-    grants: Mutex<HashSet<PathBuf>>,
+    grants: Arc<Mutex<HashSet<PathBuf>>>,
 }
 
 impl WorkspaceState {
@@ -171,7 +175,7 @@ impl WorkspaceState {
         Ok(Self {
             root: Arc::new(RwLock::new(None)),
             app_data_dir: canonicalize_existing(app_data_dir)?,
-            grants: Mutex::new(HashSet::new()),
+            grants: Arc::new(Mutex::new(HashSet::new())),
         })
     }
 
