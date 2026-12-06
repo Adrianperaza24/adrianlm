@@ -10,19 +10,29 @@ import {
   TranscriptionData,
 } from "../../store/transcriptionStore";
 
-// Resolved once per session — all VideoPlayerTab instances share the same port.
-let mediaPortPromise: Promise<number> | null = null;
-function getMediaPort(): Promise<number> {
-  if (!mediaPortPromise) {
-    mediaPortPromise = invoke<number>("get_media_server_port");
+interface MediaServerInfo {
+  port: number;
+  /** Per-launch access token; the server answers 403 without it. */
+  token: string;
+}
+
+// Resolved once per session — all VideoPlayerTab instances share the same
+// port and token.
+let mediaInfoPromise: Promise<MediaServerInfo> | null = null;
+function getMediaInfo(): Promise<MediaServerInfo> {
+  if (!mediaInfoPromise) {
+    mediaInfoPromise = invoke<MediaServerInfo>("get_media_server_info");
   }
-  return mediaPortPromise;
+  return mediaInfoPromise;
 }
 
 /** Build the streaming URL for a media file via the local HTTP media server. */
 async function mediaUrl(filePath: string): Promise<string> {
-  const port = await getMediaPort();
-  return `http://localhost:${port}/media?path=${encodeURIComponent(filePath)}`;
+  const { port, token } = await getMediaInfo();
+  return (
+    `http://localhost:${port}/media` +
+    `?token=${encodeURIComponent(token)}&path=${encodeURIComponent(filePath)}`
+  );
 }
 
 interface Props {
@@ -89,7 +99,7 @@ export function VideoPlayerTab({ node }: Props) {
     playerRef.current = player;
 
     // Resolve media server URL and assign — happens within the same microtask
-    // tick on warm calls (port is cached after first resolution).
+    // tick on warm calls (port and token are cached after first resolution).
     mediaUrl(filePath).then((src) => { video.src = src; });
 
     let hasRestored = false;

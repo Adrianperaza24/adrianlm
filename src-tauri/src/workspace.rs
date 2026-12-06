@@ -16,7 +16,7 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
-/// Workspace root shared with other subsystems (media server, S2).
+/// Workspace root, shared by every clone of `WorkspaceState`.
 pub type SharedRoot = Arc<RwLock<Option<PathBuf>>>;
 
 /// Rust-owned persistence file in `appDataDir`.
@@ -177,12 +177,6 @@ impl WorkspaceState {
             app_data_dir: canonicalize_existing(app_data_dir)?,
             grants: Arc::new(Mutex::new(HashSet::new())),
         })
-    }
-
-    /// Shared handle to the root, for the media server (S2).
-    #[allow(dead_code)]
-    pub fn root_handle(&self) -> SharedRoot {
-        Arc::clone(&self.root)
     }
 
     pub fn root(&self) -> Result<Option<PathBuf>, PathError> {

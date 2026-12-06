@@ -2,7 +2,7 @@ use tauri::{Emitter, Manager};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use crate::MediaServerPort;
+use crate::media_server::MediaServerInfo;
 use crate::workspace::{validate_name, PathMode, WorkspaceState};
 
 type Ws<'a> = tauri::State<'a, WorkspaceState>;
@@ -717,12 +717,12 @@ pub fn probe_python(app: tauri::AppHandle, python_path: Option<String>) -> serde
     })
 }
 
-/// Returns the port the local media HTTP server is bound to.
-/// The frontend constructs video src URLs as:
-///   http://localhost:{port}/media?path={encodeURIComponent(absolutePath)}
+/// Returns the local media HTTP server's port and per-launch token.
+/// The frontend constructs media src URLs as:
+///   http://localhost:{port}/media?token={token}&path={encodeURIComponent(absolutePath)}
 #[tauri::command]
-pub fn get_media_server_port(state: tauri::State<'_, MediaServerPort>) -> u16 {
-    state.0
+pub fn get_media_server_info(state: tauri::State<'_, MediaServerInfo>) -> MediaServerInfo {
+    state.inner().clone()
 }
 
 

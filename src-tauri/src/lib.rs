@@ -4,21 +4,13 @@ mod commands;
 mod media_server;
 mod workspace;
 
-/// Managed state: port the media HTTP server is listening on.
-pub struct MediaServerPort(pub u16);
-
 pub fn run() {
-    // Start the local media server before building the Tauri app so the port
-    // is available as managed state as soon as the app starts.
-    let media_port = media_server::start();
-
     tauri::Builder::default()
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_dialog::init())
         .manage(commands::TranscriptionJobs(
             std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()))
         ))
-        .manage(MediaServerPort(media_port))
         .setup(|app| {
             let app_data_dir = app
                 .path()
@@ -34,6 +26,12 @@ pub fn run() {
             // pick_directory / restore_workspace only.
             let workspace = workspace::WorkspaceState::new(&app_data_dir)
                 .expect("Failed to initialise workspace state");
+
+            // Local media server (S2). It holds a handle sharing the root with
+            // the managed state; port and per-launch token are managed state,
+            // read by the frontend via get_media_server_info.
+            let media_info = media_server::start(workspace.clone());
+            app.manage(media_info);
             app.manage(workspace);
 
             let layout_path = app_data_dir.join("layout.json");
@@ -77,7 +75,7 @@ pub fn run() {
             commands::save_transcript,
             commands::get_managed_python_path,
             commands::setup_python_env,
-            commands::get_media_server_port,
+            commands::get_media_server_info,
             commands::read_file_text,
             commands::write_file_text,
             commands::create_excalidraw_asset,
