@@ -24,6 +24,7 @@ type KeyMode = "keep" | "set" | "clear";
 const KIND_LABELS: Record<ProviderKind, string> = {
   ollama_native: "Ollama (native API)",
   openai_compatible: "OpenAI-compatible",
+  anthropic: "Anthropic (Messages API)",
 };
 
 const DEFAULT_NUM_CTX = 16384;
@@ -398,7 +399,9 @@ export function LlmProvidersDialog() {
                     hint={
                       draft.kind === "ollama_native"
                         ? "Server root, e.g. http://127.0.0.1:11434"
-                        : "Including the version path, e.g. https://api.openai.com/v1"
+                        : draft.kind === "anthropic"
+                          ? "Including the version path: https://api.anthropic.com/v1"
+                          : "Including the version path, e.g. https://api.openai.com/v1"
                     }
                   >
                     <input
@@ -418,7 +421,7 @@ export function LlmProvidersDialog() {
                         className={inputClass}
                         list="llm-provider-models"
                         spellCheck={false}
-                        placeholder={models.length ? "Choose or type a model" : "e.g. llama3.1:8b"}
+                        placeholder={models.length ? "Choose or type a model" : draft.kind === "anthropic" ? "Save, then Load the model list" : "e.g. llama3.1:8b"}
                         value={draft.defaultModel ?? ""}
                         onChange={(e) => update({ defaultModel: e.target.value || null })}
                       />

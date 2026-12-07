@@ -21,6 +21,7 @@ pub enum ProviderKind {
     OllamaNative,
     #[serde(rename = "openai_compatible")]
     OpenAiCompatible,
+    Anthropic,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,7 +31,7 @@ pub struct ProviderConfig {
     pub kind: ProviderKind,
     pub label: String,
     /// Ollama native: host root (`http://127.0.0.1:11434`).
-    /// OpenAI-compatible: including the version prefix (`…/v1`).
+    /// OpenAI-compatible and Anthropic: including the version prefix (`…/v1`).
     pub base_url: String,
     #[serde(default)]
     pub default_model: Option<String>,
