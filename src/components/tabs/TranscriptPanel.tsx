@@ -6,6 +6,7 @@ import {
   TranscriptionData,
 } from "../../store/transcriptionStore";
 import { useSettingsStore } from "../../store/settingsStore";
+import { useHfTokenStore } from "../../store/hfTokenStore";
 
 interface Props {
   filePath: string;
@@ -43,6 +44,11 @@ export function TranscriptPanel({ filePath, style }: Props) {
   } = useTranscriptionStore();
 
   const { settings, updateSettings } = useSettingsStore();
+  const hfTokenStored = useHfTokenStore((s) => s.hasToken);
+  const loadHfToken = useHfTokenStore((s) => s.load);
+  useEffect(() => {
+    if (hfTokenStored === null) loadHfToken().catch((e) => console.error("[TranscriptPanel] hf_token_status failed:", e));
+  }, [hfTokenStored, loadHfToken]);
 
   const transcription = data[filePath];
   const activeIdx = activeSegmentIndex[filePath] ?? -1;
@@ -130,7 +136,6 @@ export function TranscriptPanel({ filePath, style }: Props) {
       model: settings.whisperModel,
       language: null,
       diarize: settings.diarizeEnabled,
-      hfToken: settings.hfToken || null,
       pythonPath: settings.pythonPath || null,
     }).catch((e) => {
       console.error("[TranscriptPanel] transcribe_file invoke failed:", e);
@@ -138,7 +143,7 @@ export function TranscriptPanel({ filePath, style }: Props) {
     });
   };
 
-  const needsHfToken = settings.diarizeEnabled && !settings.hfToken;
+  const needsHfToken = settings.diarizeEnabled && hfTokenStored === false;
   const savePath = transcriptFilePath(filePath);
 
   return (

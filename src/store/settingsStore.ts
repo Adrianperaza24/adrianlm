@@ -12,7 +12,7 @@ export interface AppSettings {
   // Transcription settings
   whisperModel: string;
   diarizeEnabled: boolean;
-  hfToken: string;
+  // The Hugging Face token is not here: it is in the OS keychain (hfTokenStore).
   /** Absolute path to the Python interpreter to use for transcription.
    *  Empty string = auto-detect (recommended). */
   pythonPath: string;
@@ -27,7 +27,6 @@ const DEFAULTS: AppSettings = {
   activityPanelWidth: 240,
   whisperModel: "large-v3-turbo",
   diarizeEnabled: false,
-  hfToken: "",
   pythonPath: "",
 };
 
