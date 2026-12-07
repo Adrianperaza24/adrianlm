@@ -5,6 +5,7 @@ import { AudioPlayerTab } from "../tabs/AudioPlayerTab";
 import { PDFViewerTab } from "../tabs/PDFViewerTab";
 import { NotebookTab } from "../tabs/NotebookTab";
 import { ExcalidrawTab } from "../tabs/ExcalidrawTab";
+import { AssistantTab } from "../tabs/AssistantTab";
 
 const BlankTab = () => (
   <div className="flex h-full w-full items-center justify-center text-muted text-sm select-none">
@@ -12,16 +13,11 @@ const BlankTab = () => (
   </div>
 );
 
-const SidebarTab = () => (
-  <div className="flex h-full flex-col bg-surface p-3">
-    <span className="text-xs uppercase tracking-wider text-secondary">Agent Chat</span>
-    <div className="mt-2 text-xs text-muted">Phase 4</div>
-  </div>
-);
-
 const COMPONENT_MAP: Record<string, React.ComponentType<{ node: TabNode }>> = {
   blank:       ({ node: _ }) => <BlankTab />,
-  sidebar:     ({ node: _ }) => <SidebarTab />,
+  // The left-border panel (id "sidebar-panel") hosts an assistant too.
+  sidebar:     (props) => <AssistantTab {...props} />,
+  assistant:   (props) => <AssistantTab {...props} />,
   activity:    ({ node: _ }) => <FilePanel />,
   videoplayer: (props) => <VideoPlayerTab {...props} />,
   audioplayer: (props) => <AudioPlayerTab {...props} />,

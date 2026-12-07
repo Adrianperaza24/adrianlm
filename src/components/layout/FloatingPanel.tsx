@@ -6,7 +6,7 @@ import { tabFactory } from "./TabFactory";
 
 interface Props extends FloatingPanelState {}
 
-export function FloatingPanel({ id, title, component, x, y, width, height }: Props) {
+export function FloatingPanel({ id, title, component, config, x, y, width, height }: Props) {
   const updatePanel = useFloatingPanelStore((s) => s.updatePanel);
   const removeFloatingPanel = useFloatingPanelStore((s) => s.removeFloatingPanel);
   const { model, persistLayout } = useLayoutStore();
@@ -54,7 +54,7 @@ export function FloatingPanel({ id, title, component, x, y, width, height }: Pro
     if (!activeTabset) return;
     model.doAction(
       Actions.addNode(
-        { type: "tab", name: title, component },
+        { type: "tab", name: title, component, ...(config ? { config } : {}) },
         activeTabset.getId(),
         DockLocation.CENTER,
         -1
@@ -68,7 +68,7 @@ export function FloatingPanel({ id, title, component, x, y, width, height }: Pro
     getId: () => id,
     getName: () => title,
     getComponent: () => component,
-    getConfig: () => ({}),
+    getConfig: () => config ?? {},
   } as unknown as TabNode;
 
   return (

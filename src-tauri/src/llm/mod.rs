@@ -70,10 +70,22 @@ pub struct Usage {
     pub output_tokens: Option<u64>,
 }
 
+/// Which part of the answer a text fragment belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Channel {
+    /// The answer.
+    Content,
+    /// A thinking model's reasoning (Ollama `message.thinking`,
+    /// OpenAI-compatible `delta.reasoning_content` / `delta.reasoning`).
+    Reasoning,
+}
+
 /// One decoded item of a streamed response.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamEvent {
     Delta(String),
+    Reasoning(String),
     Done {
         finish_reason: Option<String>,
         usage: Option<Usage>,
@@ -240,7 +252,8 @@ pub async fn list_models(client: &Client, provider: &dyn Provider) -> Result<Vec
     Ok(models)
 }
 
-/// Run one streamed chat. `on_delta` gets each text fragment in order.
+/// Run one streamed chat. `on_delta` gets each text fragment in order,
+/// tagged with its [`Channel`].
 /// Cancelling `cancel` drops the connection (the server stops generating)
 /// and returns `Ok` with `cancelled: true`.
 pub async fn stream_chat(
@@ -248,7 +261,7 @@ pub async fn stream_chat(
     provider: &dyn Provider,
     req: &ChatRequest,
     cancel: &CancellationToken,
-    mut on_delta: impl FnMut(&str),
+    mut on_delta: impl FnMut(Channel, &str),
 ) -> Result<ChatOutcome, LlmError> {
     let cancelled = || Ok(ChatOutcome { cancelled: true, ..Default::default() });
 
@@ -270,8 +283,9 @@ pub async fn stream_chat(
     let mut handle = |events: Vec<StreamEvent>, outcome: &mut ChatOutcome, done: &mut bool| {
         for ev in events {
             match ev {
-                StreamEvent::Delta(s) if !*done => on_delta(&s),
-                StreamEvent::Delta(_) => {}
+                StreamEvent::Delta(s) if !*done => on_delta(Channel::Content, &s),
+                StreamEvent::Reasoning(s) if !*done => on_delta(Channel::Reasoning, &s),
+                StreamEvent::Delta(_) | StreamEvent::Reasoning(_) => {}
                 StreamEvent::Done { finish_reason, usage } => {
                     outcome.finish_reason = finish_reason;
                     outcome.usage = usage;

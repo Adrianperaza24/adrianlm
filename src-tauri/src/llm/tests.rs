@@ -21,6 +21,16 @@ fn feed_all(dec: &mut dyn StreamDecoder, chunks: &[&[u8]]) -> Result<Vec<StreamE
     Ok(out)
 }
 
+fn reasoning_of(events: &[StreamEvent]) -> String {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            StreamEvent::Reasoning(s) => Some(s.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
 fn text_of(events: &[StreamEvent]) -> String {
     events
         .iter()
@@ -74,6 +84,29 @@ fn ndjson_byte_by_byte() {
             usage: Some(Usage { input_tokens: Some(12), output_tokens: Some(2) }),
         }
     );
+}
+
+#[test]
+fn reasoning_is_a_separate_channel() {
+    let ndjson = concat!(
+        r#"{"message":{"role":"assistant","content":"","thinking":"Let me "},"done":false}"#, "\n",
+        r#"{"message":{"role":"assistant","content":"","thinking":"think."},"done":false}"#, "\n",
+        r#"{"message":{"role":"assistant","content":"Answer"},"done":false}"#, "\n",
+        r#"{"message":{"content":""},"done":true,"done_reason":"stop"}"#, "\n",
+    );
+    let ev = feed_all(&mut NdjsonDecoder::default(), &[ndjson.as_bytes()]).unwrap();
+    assert_eq!(reasoning_of(&ev), "Let me think.");
+    assert_eq!(text_of(&ev), "Answer");
+
+    let sse = concat!(
+        "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Hmm\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"reasoning\":\", ok\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Yes\"}}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let ev = feed_all(&mut SseDecoder::default(), &[sse.as_bytes()]).unwrap();
+    assert_eq!(reasoning_of(&ev), "Hmm, ok");
+    assert_eq!(text_of(&ev), "Yes");
 }
 
 #[test]
@@ -314,7 +347,7 @@ async fn ollama_stream_end_to_end() {
     let (base, rx) = mock_server(OK_NDJSON, parts, Duration::from_millis(5)).await;
     let p = OllamaNative::new(&base, Some(8192));
     let mut text = String::new();
-    let out = stream_chat(&build_client(), &p, &req("m"), &CancellationToken::new(), |d| text.push_str(d))
+    let out = stream_chat(&build_client(), &p, &req("m"), &CancellationToken::new(), |_, d| text.push_str(d))
         .await
         .unwrap();
     assert_eq!(text, "Hello");
@@ -337,7 +370,7 @@ async fn cancel_stops_mid_stream_and_closes_connection() {
     let c2 = cancel.clone();
     let out = tokio::time::timeout(
         Duration::from_secs(5),
-        stream_chat(&build_client(), &p, &req("m"), &cancel, |_| {
+        stream_chat(&build_client(), &p, &req("m"), &cancel, |_, _| {
             n += 1;
             if n == 3 {
                 c2.cancel();
@@ -370,7 +403,7 @@ async fn cancel_before_response_headers() {
         c2.cancel();
     });
     let p = OllamaNative::new(&base, None);
-    let out = tokio::time::timeout(Duration::from_secs(5), stream_chat(&build_client(), &p, &req("m"), &cancel, |_| {}))
+    let out = tokio::time::timeout(Duration::from_secs(5), stream_chat(&build_client(), &p, &req("m"), &cancel, |_, _| {}))
         .await
         .unwrap()
         .unwrap();
@@ -382,7 +415,7 @@ async fn http_error_status_maps_to_api_error() {
     let head = "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"error\":\"model \\\"nope\\\" not found, try pulling it first\"}";
     let (base, _rx) = mock_server(head, vec![], Duration::ZERO).await;
     let p = OllamaNative::new(&base, None);
-    let err = stream_chat(&build_client(), &p, &req("nope"), &CancellationToken::new(), |_| {})
+    let err = stream_chat(&build_client(), &p, &req("nope"), &CancellationToken::new(), |_, _| {})
         .await
         .unwrap_err();
     assert_eq!(
@@ -396,7 +429,7 @@ async fn truncated_stream_is_an_error() {
     let parts = vec!["{\"message\":{\"content\":\"a\"},\"done\":false}\n".to_string()];
     let (base, _rx) = mock_server(OK_NDJSON, parts, Duration::ZERO).await;
     let p = OllamaNative::new(&base, None);
-    let err = stream_chat(&build_client(), &p, &req("m"), &CancellationToken::new(), |_| {})
+    let err = stream_chat(&build_client(), &p, &req("m"), &CancellationToken::new(), |_, _| {})
         .await
         .unwrap_err();
     assert!(matches!(err, LlmError::Protocol(_)), "{err:?}");
@@ -408,7 +441,7 @@ async fn openai_stream_sends_bearer_and_decodes() {
     let (base, rx) = mock_server(OK_SSE, parts, Duration::ZERO).await;
     let p = OpenAiCompatible::new(&format!("{base}/v1/"), Some("sk-test".into()));
     let mut text = String::new();
-    let out = stream_chat(&build_client(), &p, &req("m"), &CancellationToken::new(), |d| text.push_str(d))
+    let out = stream_chat(&build_client(), &p, &req("m"), &CancellationToken::new(), |_, d| text.push_str(d))
         .await
         .unwrap();
     assert_eq!(text, "Hi there");
@@ -600,7 +633,7 @@ async fn live_ollama_stream_and_cancel() {
     assert!(models.contains(&model), "{model} not in {models:?}");
 
     let mut text = String::new();
-    let out = stream_chat(&client, &p, &req_with(&model, "Reply with exactly: ok"), &CancellationToken::new(), |d| {
+    let out = stream_chat(&client, &p, &req_with(&model, "Reply with exactly: ok"), &CancellationToken::new(), |_, d| {
         text.push_str(d)
     })
     .await
@@ -611,7 +644,7 @@ async fn live_ollama_stream_and_cancel() {
     let cancel = CancellationToken::new();
     let c2 = cancel.clone();
     let mut chunks = 0;
-    let out = stream_chat(&client, &p, &req_with(&model, "Count from 1 to 500, one number per line."), &cancel, |_| {
+    let out = stream_chat(&client, &p, &req_with(&model, "Count from 1 to 500, one number per line."), &cancel, |_, _| {
         chunks += 1;
         if chunks == 5 {
             c2.cancel();

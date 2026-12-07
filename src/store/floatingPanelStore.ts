@@ -4,6 +4,8 @@ export interface FloatingPanelState {
   id: string;
   title: string;
   component: string;
+  /** The tab's FlexLayout config (filePath, conversationId, …), kept so docking back restores it. */
+  config?: Record<string, unknown>;
   x: number;
   y: number;
   width: number;

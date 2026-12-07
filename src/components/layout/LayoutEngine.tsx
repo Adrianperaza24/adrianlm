@@ -4,6 +4,7 @@ import { useLayoutStore } from "../../store/layoutStore";
 import { useFloatingPanelStore } from "../../store/floatingPanelStore";
 import { tabFactory } from "./TabFactory";
 import { isAffinityViolation, healTabsetPanelTypes } from "../../lib/tabRouter";
+import { conversationKey, useAssistantStore } from "../../store/assistantStore";
 import "flexlayout-react/style/dark.css";
 
 // FlexLayout's main window ID — from Model.MAIN_WINDOW_ID
@@ -194,6 +195,13 @@ export function LayoutEngine() {
   if (!model) return null;
 
   const onAction = (action: Action): Action | undefined => {
+    // Closing an assistant tab ends its conversation (moves and popouts keep it).
+    if (action.type === Actions.DELETE_TAB) {
+      const node = model.getNodeById(action.data?.node as string);
+      if (node && node.getType() === "tab" && ["assistant", "sidebar"].includes((node as TabNode).getComponent() ?? "")) {
+        useAssistantStore.getState().dispose(conversationKey(node as TabNode));
+      }
+    }
     if (action.type === Actions.POPOUT_TAB) {
       // FlexLayout popoutTab() creates: { type: POPOUT_TAB, data: { node: id } }
       const nodeId = action.data?.node as string | undefined;
@@ -209,6 +217,7 @@ export function LayoutEngine() {
             id: nodeId,
             title: tabNode.getName(),
             component: tabNode.getComponent() ?? "blank",
+            config: tabNode.getConfig() ?? undefined,
             x: 120,
             y: 120,
             width: 480,

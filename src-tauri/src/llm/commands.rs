@@ -2,7 +2,7 @@
 //!
 //! Streaming: `llm_chat` returns as soon as the request is accepted; output
 //! arrives as events keyed by `requestId`:
-//! - `llm:chunk` `{ requestId, delta }`
+//! - `llm:chunk` `{ requestId, delta, channel }` (`channel`: `content` | `reasoning`)
 //! - `llm:done`  `{ requestId, finishReason, usage, cancelled }`
 //! - `llm:error` `{ requestId, message }`
 //!
@@ -44,6 +44,7 @@ pub struct ChatStarted {
 struct ChunkEvent<'a> {
     request_id: &'a str,
     delta: &'a str,
+    channel: super::Channel,
 }
 
 #[derive(Clone, Serialize)]
@@ -145,8 +146,8 @@ pub async fn llm_chat(
     tauri::async_runtime::spawn(async move {
         // Removes the entry however the task ends.
         let _guard = ActiveGuard { active, id: request_id.clone() };
-        let result = stream_chat(&client, provider.as_ref(), &req, &token, |delta| {
-            let _ = app.emit("llm:chunk", ChunkEvent { request_id: &request_id, delta });
+        let result = stream_chat(&client, provider.as_ref(), &req, &token, |channel, delta| {
+            let _ = app.emit("llm:chunk", ChunkEvent { request_id: &request_id, delta, channel });
         })
         .await;
         match result {

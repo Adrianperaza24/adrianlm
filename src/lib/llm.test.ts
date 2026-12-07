@@ -38,18 +38,19 @@ describe("llm commands", () => {
     const h = streamChat({
       providerId: "ollama",
       messages: [{ role: "user", content: "hi" }],
-      onDelta: (d) => deltas.push(d),
+      onDelta: (d, ch) => deltas.push(ch === "reasoning" ? `[${d}]` : d),
     });
     expect(await h.started).toEqual({ model: "m", warning: null });
     expect(callsTo("llm_chat")[0]).toMatchObject({ requestId: h.requestId, providerId: "ollama", model: null });
 
-    emit("llm:chunk", { requestId: h.requestId, delta: "Hel" });
+    emit("llm:chunk", { requestId: h.requestId, delta: "hm", channel: "reasoning" });
+    emit("llm:chunk", { requestId: h.requestId, delta: "Hel", channel: "content" });
     emit("llm:chunk", { requestId: "other", delta: "X" });
     emit("llm:chunk", { requestId: h.requestId, delta: "lo" });
     emit("llm:done", { requestId: h.requestId, finishReason: "stop", usage: null, cancelled: false });
 
     expect(await h.done).toEqual({ finishReason: "stop", usage: null, cancelled: false });
-    expect(deltas.join("")).toBe("Hello");
+    expect(deltas.join("")).toBe("[hm]Hello");
     expect([...listeners.values()].every((s) => s.size === 0)).toBe(true);
   });
 
