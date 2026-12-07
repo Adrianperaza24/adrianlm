@@ -2,8 +2,8 @@
 //!
 //! Kept out of the frontend-written `settings.json`: a provider's base URL
 //! decides where prompts and (from L2) API keys go, so only Rust writes it.
-//! L1 only reads the file (seeding the default on first launch); the
-//! add/edit commands and keychain storage are L2.
+//! Written only through the registry (`registry.rs`, L2). API keys are not
+//! stored here: only `hasApiKey`, so listing providers needs no keychain read.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 pub const FILE_NAME: &str = "llm_providers.json";
 const MAX_ID_LEN: usize = 64;
+const MAX_LABEL_LEN: usize = 80;
 const NUM_CTX_RANGE: std::ops::RangeInclusive<u32> = 512..=1_048_576;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,6 +37,9 @@ pub struct ProviderConfig {
     /// Ollama native only: context window sent as `options.num_ctx`.
     #[serde(default)]
     pub num_ctx: Option<u32>,
+    /// A key for this provider is in the keychain.
+    #[serde(default)]
+    pub has_api_key: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -54,6 +58,7 @@ pub fn default_providers() -> Vec<ProviderConfig> {
         base_url: "http://127.0.0.1:11434".into(),
         default_model: None,
         num_ctx: Some(16_384),
+        has_api_key: false,
     }]
 }
 
@@ -63,6 +68,10 @@ pub fn validate(cfg: &ProviderConfig) -> Result<(), String> {
         && cfg.id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
     if !id_ok {
         return Err(format!("invalid provider id {:?}", cfg.id));
+    }
+    let label = cfg.label.trim();
+    if label.is_empty() || label.chars().count() > MAX_LABEL_LEN || label.chars().any(char::is_control) {
+        return Err(format!("provider {}: invalid name", cfg.id));
     }
     let url = reqwest::Url::parse(&cfg.base_url)
         .map_err(|e| format!("provider {}: invalid base URL: {e}", cfg.id))?;
@@ -104,6 +113,14 @@ pub fn parse(text: &str) -> Result<Vec<ProviderConfig>, String> {
 pub fn serialize(providers: &[ProviderConfig]) -> String {
     serde_json::to_string_pretty(&ProvidersFile { version: 1, providers: providers.to_vec() })
         .expect("provider config serializes")
+}
+
+/// Write the list atomically (temp file + rename).
+pub fn save(app_data_dir: &Path, providers: &[ProviderConfig]) -> Result<(), String> {
+    let path = app_data_dir.join(FILE_NAME);
+    let tmp = app_data_dir.join(format!("{FILE_NAME}.tmp"));
+    std::fs::write(&tmp, serialize(providers)).map_err(|e| format!("could not write {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, &path).map_err(|e| format!("could not replace {}: {e}", path.display()))
 }
 
 /// Load the provider list. Missing file → seed the default and write it.

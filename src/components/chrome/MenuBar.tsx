@@ -24,6 +24,8 @@ const MENUS: MenuDef[] = [
       { type: "action", label: "New Tab", commandId: "layout.newTab", shortcut: "⌘N" },
       { type: "action", label: "Close Tab", commandId: "layout.closeActiveTab", shortcut: "⌘W" },
       { type: "separator" },
+      { type: "action", label: "AI Providers…", commandId: "settings.aiProviders" },
+      { type: "separator" },
       { type: "action", label: "Quit", commandId: "app.quit" },
     ],
   },

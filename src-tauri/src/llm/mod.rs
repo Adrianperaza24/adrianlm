@@ -10,17 +10,20 @@
 //! Studio, llama.cpp server, OpenAI, OpenRouter, Groq). Anthropic is L6.
 //!
 //! Provider configs are Rust-owned (`appDataDir/llm_providers.json`, see
-//! [`config`]), not part of the frontend-written `settings.json`: the base URL
-//! decides where prompts (and, from L2, API keys) are sent.
+//! [`config`], written only by [`registry`]), not part of the frontend-written
+//! `settings.json`: the base URL decides where prompts and API keys are sent.
+//! API keys are in the OS keychain ([`secrets`]) and never reach the frontend.
 
 pub mod commands;
 pub mod config;
 mod lines;
 pub mod ollama;
 pub mod openai;
+pub mod registry;
+pub mod secrets;
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -29,6 +32,7 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use config::{ProviderConfig, ProviderKind};
+use registry::Registry;
 
 /// Bytes of an error response body kept for the error message.
 const MAX_ERROR_BODY: usize = 2048;
@@ -149,7 +153,7 @@ pub trait Provider: Send + Sync {
     fn decoder(&self) -> Box<dyn StreamDecoder>;
 }
 
-/// Build the adapter for a config. `api_key` comes from the keychain (L2).
+/// Build the adapter for a config. `api_key` comes from the keychain.
 pub fn provider_for(cfg: &ProviderConfig, api_key: Option<String>) -> Box<dyn Provider> {
     match cfg.kind {
         ProviderKind::OllamaNative => Box::new(ollama::OllamaNative::new(&cfg.base_url, cfg.num_ctx)),
@@ -306,28 +310,31 @@ pub async fn stream_chat(
 /// Tauri managed state for the LLM bridge.
 pub struct LlmState {
     pub client: Client,
-    pub providers: RwLock<Vec<ProviderConfig>>,
+    pub registry: Arc<Registry>,
     /// Running chats by request id.
     pub active: Arc<Mutex<HashMap<String, CancellationToken>>>,
 }
 
 impl LlmState {
-    pub fn new(providers: Vec<ProviderConfig>) -> Self {
+    pub fn new(registry: Registry) -> Self {
         Self {
             client: build_client(),
-            providers: RwLock::new(providers),
+            registry: Arc::new(registry),
             active: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
-    pub fn provider_config(&self, id: &str) -> Result<ProviderConfig, LlmError> {
-        self.providers
-            .read()
-            .map_err(|_| LlmError::Invalid("provider list unavailable".into()))?
-            .iter()
-            .find(|p| p.id == id)
-            .cloned()
-            .ok_or_else(|| LlmError::Invalid(format!("Unknown provider: {id}")))
+    /// Config plus adapter with its key loaded. The keychain read runs on a
+    /// blocking thread (it may show a system prompt).
+    pub async fn provider(&self, id: &str) -> Result<(ProviderConfig, Box<dyn Provider>), LlmError> {
+        let cfg = self.registry.get(id)?;
+        let reg = self.registry.clone();
+        let c = cfg.clone();
+        let key = tauri::async_runtime::spawn_blocking(move || reg.api_key(&c))
+            .await
+            .map_err(|e| LlmError::Invalid(e.to_string()))??;
+        let provider = provider_for(&cfg, key);
+        Ok((cfg, provider))
     }
 }
 

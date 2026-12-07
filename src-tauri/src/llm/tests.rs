@@ -187,6 +187,7 @@ fn cfg(base_url: &str) -> ProviderConfig {
         base_url: base_url.into(),
         default_model: None,
         num_ctx: None,
+        has_api_key: false,
     }
 }
 
@@ -438,6 +439,151 @@ async fn connection_refused_is_network_error() {
         .await
         .unwrap_err();
     assert!(matches!(err, LlmError::Network(_)), "{err:?}");
+}
+
+// --- registry + keychain (L2) ------------------------------------------------
+
+use super::registry::{KeyUpdate, ProviderInput, Registry};
+use super::secrets::{MemoryStore, SecretStore};
+use std::sync::Arc;
+
+fn input(id: Option<&str>, base_url: &str) -> ProviderInput {
+    ProviderInput {
+        id: id.map(str::to_string),
+        kind: ProviderKind::OpenAiCompatible,
+        label: "  OpenAI  ".into(),
+        base_url: base_url.into(),
+        default_model: Some("  ".into()),
+        num_ctx: Some(8192),
+    }
+}
+
+fn set(v: &str) -> KeyUpdate {
+    KeyUpdate::Set { value: v.into() }
+}
+
+#[test]
+fn save_new_provider_stores_key_in_keychain_not_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(MemoryStore::default());
+    let reg = Registry::new(dir.path().into(), config::load(dir.path()), store.clone());
+
+    let res = reg.save(input(None, "https://api.openai.com/v1/"), set("  sk-secret-123  ")).unwrap();
+    let p = &res.provider;
+    assert!(p.id.starts_with("p-") && p.id.len() == 10, "{}", p.id);
+    assert_eq!(p.label, "OpenAI");
+    assert_eq!(p.base_url, "https://api.openai.com/v1");
+    assert_eq!(p.default_model, None);
+    assert_eq!(p.num_ctx, None, "num_ctx is Ollama-only");
+    assert!(p.has_api_key && !res.key_cleared);
+    assert_eq!(store.get(&p.id).unwrap().as_deref(), Some("sk-secret-123"));
+
+    let file = std::fs::read_to_string(dir.path().join(config::FILE_NAME)).unwrap();
+    assert!(!file.contains("sk-secret"), "key must not be in the file");
+    assert!(file.contains("\"hasApiKey\": true"));
+
+    // "Restart": a fresh registry from the file and the same keychain.
+    let reg2 = Registry::new(dir.path().into(), config::load(dir.path()), store.clone());
+    let again = reg2.get(&p.id).unwrap();
+    assert_eq!(reg2.api_key(&again).unwrap().as_deref(), Some("sk-secret-123"));
+    assert_eq!(reg2.list().len(), 2, "default Ollama + new provider");
+}
+
+#[test]
+fn origin_change_without_new_key_deletes_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(MemoryStore::default());
+    let reg = Registry::new(dir.path().into(), vec![], store.clone());
+    let id = reg.save(input(None, "https://api.openai.com/v1"), set("sk-1")).unwrap().provider.id;
+
+    // Same origin, other path: key kept.
+    let r = reg.save(input(Some(&id), "https://api.openai.com/v2"), KeyUpdate::Keep).unwrap();
+    assert!(r.provider.has_api_key && !r.key_cleared);
+    assert!(store.get(&id).unwrap().is_some());
+
+    // Other host: key deleted.
+    let r = reg.save(input(Some(&id), "https://evil.example/v1"), KeyUpdate::Keep).unwrap();
+    assert!(!r.provider.has_api_key && r.key_cleared);
+    assert_eq!(store.get(&id).unwrap(), None);
+
+    // Other host with a newly entered key: stored.
+    let r = reg.save(input(Some(&id), "https://openrouter.ai/api/v1"), set("sk-2")).unwrap();
+    assert!(r.provider.has_api_key && !r.key_cleared);
+
+    // Port change counts as another origin.
+    let r = reg.save(input(Some(&id), "https://openrouter.ai:8443/api/v1"), KeyUpdate::Keep).unwrap();
+    assert!(r.key_cleared);
+}
+
+#[test]
+fn clear_and_delete_remove_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(MemoryStore::default());
+    let reg = Registry::new(dir.path().into(), vec![], store.clone());
+    let id = reg.save(input(None, "https://api.groq.com/openai/v1"), set("gsk")).unwrap().provider.id;
+
+    let r = reg.save(input(Some(&id), "https://api.groq.com/openai/v1"), KeyUpdate::Clear).unwrap();
+    assert!(!r.provider.has_api_key);
+    assert_eq!(store.get(&id).unwrap(), None);
+    assert_eq!(reg.api_key(&r.provider).unwrap(), None);
+
+    reg.save(input(Some(&id), "https://api.groq.com/openai/v1"), set("gsk2")).unwrap();
+    reg.delete(&id).unwrap();
+    assert!(reg.get(&id).is_err());
+    assert_eq!(store.get(&id).unwrap(), None);
+    assert!(config::load(dir.path()).is_empty());
+    assert!(reg.delete(&id).is_err());
+}
+
+#[test]
+fn invalid_saves_change_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(MemoryStore::default());
+    let reg = Registry::new(dir.path().into(), config::default_providers(), store.clone());
+
+    assert!(reg.save(input(None, "https://h/v1"), set("   ")).is_err());
+    assert!(reg.save(input(None, "https://h/v1"), set("a\nb")).is_err());
+    assert!(reg.save(input(None, "ftp://h"), set("k")).is_err());
+    assert!(reg.save(input(Some("nope"), "https://h/v1"), KeyUpdate::Keep).is_err());
+    let mut blank = input(None, "https://h/v1");
+    blank.label = "  ".into();
+    assert!(reg.save(blank, KeyUpdate::Keep).is_err());
+
+    assert_eq!(reg.list(), config::default_providers());
+    assert!(store.0.lock().unwrap().is_empty());
+    assert!(!dir.path().join(config::FILE_NAME).exists(), "nothing written");
+}
+
+#[test]
+fn key_update_wire_format() {
+    let k: KeyUpdate = serde_json::from_str(r#"{"action":"set","value":"x"}"#).unwrap();
+    assert!(matches!(k, KeyUpdate::Set { .. }));
+    assert!(matches!(serde_json::from_str(r#"{"action":"keep"}"#).unwrap(), KeyUpdate::Keep));
+    assert!(matches!(serde_json::from_str(r#"{"action":"clear"}"#).unwrap(), KeyUpdate::Clear));
+    let i: ProviderInput = serde_json::from_str(
+        r#"{"id":null,"kind":"ollama_native","label":"L","baseUrl":"http://127.0.0.1:11434","defaultModel":null,"numCtx":16384}"#,
+    )
+    .unwrap();
+    assert_eq!(i.num_ctx, Some(16384));
+    // hasApiKey is Rust-owned: the frontend cannot set it.
+    assert!(serde_json::from_str::<ProviderInput>(
+        r#"{"kind":"ollama_native","label":"L","baseUrl":"http://h","hasApiKey":true}"#
+    )
+    .is_err());
+}
+
+/// Real OS keychain round trip. `cargo test llm::tests::live_keychain -- --ignored`
+#[test]
+#[ignore]
+fn live_keychain_roundtrip() {
+    use super::secrets::KeychainStore;
+    let id = "adrianlm-test-entry";
+    let s = KeychainStore;
+    s.set(id, "secret-value").unwrap();
+    assert_eq!(s.get(id).unwrap().as_deref(), Some("secret-value"));
+    s.delete(id).unwrap();
+    assert_eq!(s.get(id).unwrap(), None);
+    s.delete(id).unwrap();
 }
 
 // --- real local Ollama (manual) ----------------------------------------------

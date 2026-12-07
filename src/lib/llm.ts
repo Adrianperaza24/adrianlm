@@ -15,6 +15,62 @@ export interface ProviderConfig {
   baseUrl: string;
   defaultModel: string | null;
   numCtx: number | null;
+  /** A key is stored in the OS keychain. The key itself never reaches the frontend. */
+  hasApiKey: boolean;
+}
+
+/** Editable fields; `id: null` creates a provider (Rust assigns the id). */
+export interface ProviderInput {
+  id: string | null;
+  kind: ProviderKind;
+  label: string;
+  baseUrl: string;
+  defaultModel: string | null;
+  numCtx: number | null;
+}
+
+export type KeyUpdate =
+  | { action: "keep" }
+  | { action: "set"; value: string }
+  | { action: "clear" };
+
+export interface SaveResult {
+  provider: ProviderConfig;
+  /** The stored key was deleted because the base URL moved to another host. */
+  keyCleared: boolean;
+}
+
+export interface ProviderPreset {
+  name: string;
+  kind: ProviderKind;
+  baseUrl: string;
+  numCtx: number | null;
+  needsKey: boolean;
+}
+
+export const PROVIDER_PRESETS: ProviderPreset[] = [
+  { name: "Ollama", kind: "ollama_native", baseUrl: "http://127.0.0.1:11434", numCtx: 16384, needsKey: false },
+  { name: "LM Studio", kind: "openai_compatible", baseUrl: "http://127.0.0.1:1234/v1", numCtx: null, needsKey: false },
+  { name: "llama.cpp server", kind: "openai_compatible", baseUrl: "http://127.0.0.1:8080/v1", numCtx: null, needsKey: false },
+  { name: "OpenAI", kind: "openai_compatible", baseUrl: "https://api.openai.com/v1", numCtx: null, needsKey: true },
+  { name: "OpenRouter", kind: "openai_compatible", baseUrl: "https://openrouter.ai/api/v1", numCtx: null, needsKey: true },
+  { name: "Groq", kind: "openai_compatible", baseUrl: "https://api.groq.com/openai/v1", numCtx: null, needsKey: true },
+  { name: "Custom (OpenAI-compatible)", kind: "openai_compatible", baseUrl: "", numCtx: null, needsKey: false },
+];
+
+/** scheme://host:port, or null for an unparsable URL. Mirrors Rust's origin check. */
+export function urlOrigin(url: string): string | null {
+  try {
+    return new URL(url.trim()).origin;
+  } catch {
+    return null;
+  }
+}
+
+/** Saving `baseUrl` without a new key would delete `saved`'s stored key. */
+export function wouldClearKey(saved: ProviderConfig | null, baseUrl: string, key: KeyUpdate): boolean {
+  if (!saved?.hasApiKey || key.action !== "keep") return false;
+  return urlOrigin(saved.baseUrl) !== urlOrigin(baseUrl);
 }
 
 export type Role = "system" | "user" | "assistant";
@@ -47,6 +103,14 @@ export interface ConnectionInfo {
 
 export function listProviders(): Promise<ProviderConfig[]> {
   return invoke<ProviderConfig[]>("llm_list_providers");
+}
+
+export function saveProvider(input: ProviderInput, apiKey: KeyUpdate): Promise<SaveResult> {
+  return invoke<SaveResult>("llm_save_provider", { input, apiKey });
+}
+
+export function deleteProvider(providerId: string): Promise<void> {
+  return invoke<void>("llm_delete_provider", { providerId });
 }
 
 export function listModels(providerId: string): Promise<string[]> {
