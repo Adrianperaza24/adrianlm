@@ -1,6 +1,6 @@
 //! Explorer file operations: New File / New Folder, Duplicate, templates.
 //! Plain functions over `WorkspaceState`; the Tauri commands in `commands.rs`
-//! are thin wrappers.
+//! are thin wrappers. None of them overwrites an existing entry.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -156,7 +156,7 @@ fn substitute(s: &str, provided_name: &str, date_str: &str) -> String {
 
 /// Instantiates a template from `<root>/.templates` inside `target_dir` and
 /// returns the created path. `{{TITLE}}` / `{{DATE}}` are substituted in
-/// names and text contents.
+/// names and text contents. Refuses when the file or folder already exists.
 pub fn apply_template(
     ws: &WorkspaceState,
     template_path: &Path,
@@ -182,6 +182,9 @@ pub fn apply_template(
 
     if is_dir {
         let new_dir = ws.resolve_in_root(target.join(provided_name), PathMode::New)?;
+        if std::fs::symlink_metadata(&new_dir).is_ok() {
+            return Err(already_exists(&new_dir));
+        }
         copy_template_recursive(&src, &new_dir, provided_name, date_str)?;
         Ok(new_dir)
     } else {
@@ -224,15 +227,11 @@ fn copy_template_recursive(src_dir: &Path, dest_dir: &Path, provided_name: &str,
 
 /// Text files get placeholders substituted; other files are copied as is.
 fn copy_template_file(src: &Path, dest: &Path, provided_name: &str, date_str: &str) -> Result<(), String> {
-    if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let bytes = std::fs::read(src).map_err(|e| e.to_string())?;
+    match String::from_utf8(bytes) {
+        Ok(text) => create_new_file(dest, substitute(&text, provided_name, date_str).as_bytes()),
+        Err(e) => create_new_file(dest, e.as_bytes()),
     }
-    if let Ok(content) = std::fs::read_to_string(src) {
-        std::fs::write(dest, substitute(&content, provided_name, date_str)).map_err(|e| e.to_string())?;
-    } else {
-        std::fs::copy(src, dest).map_err(|e| e.to_string())?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -366,13 +365,26 @@ mod tests {
     }
 
     #[test]
-    fn folder_template_substitutes_names() {
+    fn file_template_refuses_to_overwrite() {
+        let (_tmp, root, ws, t) = seeded();
+        fs::write(root.join("Intro.md"), "precious").unwrap();
+        let err = apply_template(&ws, &t.join("Blank Note.md"), &root, "Intro", "2026-12-07", false).unwrap_err();
+        assert_eq!(err, "\"Intro.md\" already exists");
+        assert_eq!(fs::read_to_string(root.join("Intro.md")).unwrap(), "precious");
+    }
+
+    #[test]
+    fn folder_template_substitutes_names_and_refuses_to_overwrite() {
         let (_tmp, root, ws, t) = seeded();
         let out = apply_template(&ws, &t.join("Course Module"), &root, "Unit 1", "2026-12-07", true).unwrap();
         assert_eq!(out, root.join("Unit 1"));
         assert!(out.join("assets").is_dir());
         assert!(fs::read_to_string(out.join("Unit 1.md")).unwrap().starts_with("# Module: Unit 1\n"));
 
+        fs::write(out.join("Unit 1.md"), "my notes").unwrap();
+        let err = apply_template(&ws, &t.join("Course Module"), &root, "Unit 1", "2026-12-07", true).unwrap_err();
+        assert_eq!(err, "\"Unit 1\" already exists");
+        assert_eq!(fs::read_to_string(out.join("Unit 1.md")).unwrap(), "my notes");
     }
 
     #[test]
