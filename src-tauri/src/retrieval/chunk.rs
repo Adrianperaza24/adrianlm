@@ -71,8 +71,7 @@ pub struct Chunk {
 
 impl Chunk {
     /// URL fragment for an `adrianlm://open?path=…#…` link (L8): the heading
-    /// slug, or `t=<seconds>`. Used by search results (R4).
-    #[allow(dead_code)]
+    /// slug, or `t=<seconds>`.
     pub fn anchor(&self) -> Option<String> {
         match self.kind {
             ChunkKind::Note => self.slug.clone(),

@@ -8,10 +8,12 @@
 //!   chunksReused, current, paused}`, then exactly one of
 //!   `index:done {course, …Outcome}` / `index:error {course, code, message}`.
 //! - `index_cancel(path)`: stop it; the work done so far is saved.
+//! - `index_search(path, query, k?, budget?)` (R4): hybrid search of the
+//!   course index; passages with workspace-relative paths and L8 anchors.
 //!
 //! Errors are `{code, message}`; `code` is `stale` (rebuild needed),
 //! `cloud_consent` (cloud embedder without the course's opt-in, scope R-D1),
-//! `running` or `failed`.
+//! `running`, `no_index` (search before the first indexing) or `failed`.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -21,7 +23,9 @@ use serde::Serialize;
 use tauri::Emitter;
 use tokio_util::sync::CancellationToken;
 
+use super::chunk::ChunkKind;
 use super::job::{self, HttpEmbedder, Job, JobError, Outcome, Pending, Progress, Target};
+use super::search::{self, Loaded};
 use super::store::{self, EmbeddingId};
 use crate::commands::TranscriptionJobs;
 use crate::course;
@@ -302,4 +306,200 @@ impl Drop for JobGuard {
             m.remove(&self.course);
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Search (R4)
+// ---------------------------------------------------------------------------
+
+/// Loaded indexes by course, reloaded when the index on disk changes.
+#[derive(Default, Clone)]
+pub struct SearchCache(pub Arc<Mutex<HashMap<PathBuf, Arc<Loaded>>>>);
+
+/// Courses kept in memory (an index of a long course is tens of MB).
+const CACHED_COURSES: usize = 4;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchHit {
+    /// Workspace-relative, as cited in L8 links (the media file for transcripts).
+    pub path: String,
+    pub kind: ChunkKind,
+    /// L8 fragment: heading slug or `t=<seconds>`.
+    pub anchor: Option<String>,
+    pub heading_path: Vec<String>,
+    pub start: Option<f64>,
+    pub end: Option<f64>,
+    pub speakers: Vec<String>,
+    pub text: String,
+    pub tokens: usize,
+    pub score: f64,
+    pub similarity: Option<f32>,
+    pub vector_rank: Option<usize>,
+    pub keyword_rank: Option<usize>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchResponse {
+    pub course: String,
+    pub hits: Vec<SearchHit>,
+    /// `hybrid`, or `keyword` when the question could not be embedded.
+    pub mode: &'static str,
+    pub warning: Option<String>,
+    /// Tokens of all passages.
+    pub tokens: usize,
+    /// The index misses files (a job was cancelled or failed).
+    pub complete: bool,
+    /// The index no longer matches the embedding settings (rebuild offered).
+    pub stale: Option<String>,
+    pub chunks_searched: usize,
+}
+
+fn workspace_rel(root: &Path, course: &Path, rel: &str) -> String {
+    let base = course.strip_prefix(root).map(|p| p.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/")).unwrap_or_default();
+    if base.is_empty() { rel.to_string() } else { format!("{base}/{rel}") }
+}
+
+/// Search the index of the course `path` belongs to.
+#[tauri::command]
+pub async fn index_search(
+    llm: tauri::State<'_, LlmState>,
+    ws: tauri::State<'_, WorkspaceState>,
+    cache: tauri::State<'_, SearchCache>,
+    path: String,
+    query: String,
+    k: Option<usize>,
+    budget: Option<usize>,
+) -> Result<SearchResponse, IndexError> {
+    let query = query.trim().to_string();
+    if query.is_empty() || query.chars().count() > search::MAX_QUERY_CHARS {
+        return Err(format!("The question must be 1–{} characters", search::MAX_QUERY_CHARS).into());
+    }
+    let opts = search::Options {
+        k: k.unwrap_or(search::DEFAULT_K).clamp(1, search::MAX_K),
+        budget: budget.unwrap_or(search::DEFAULT_BUDGET).clamp(200, 32_000),
+    };
+    let ws = ws.inner().clone();
+    let (course, marker) = course_dirs(&ws, &path, false)?;
+    let root = ws.require_root().map_err(|e| e.to_string())?;
+
+    // The index, from the cache unless it changed on disk.
+    let cache = cache.0.clone();
+    let c2 = course.clone();
+    let loaded: Arc<Loaded> = tauri::async_runtime::spawn_blocking(move || -> Result<Arc<Loaded>, IndexError> {
+        let meta = store::load_meta(&marker)?.ok_or_else(|| IndexError {
+            code: "no_index",
+            message: "This course has no index yet; index it first".into(),
+        })?;
+        if let Some(l) = cache.lock().ok().and_then(|m| m.get(&c2).cloned()) {
+            if l.updated_at_ms == meta.updated_at_ms && l.embedding == meta.embedding && l.len() == meta.chunk_count() {
+                return Ok(l);
+            }
+        }
+        let index = store::load(&marker)?.ok_or_else(|| IndexError { code: "no_index", message: "The index disappeared".into() })?;
+        let l = Arc::new(Loaded::new(index));
+        if let Ok(mut m) = cache.lock() {
+            if m.len() >= CACHED_COURSES && !m.contains_key(&c2) {
+                if let Some(k) = m.keys().next().cloned() {
+                    m.remove(&k);
+                }
+            }
+            m.insert(c2, l.clone());
+        }
+        Ok(l)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    let stale = target(&llm).ok().and_then(|(t, _)| {
+        let mut m = store::Index::new(loaded.embedding.clone(), false);
+        m.complete = loaded.complete;
+        job::stale_reason(&m.meta(), &t)
+    });
+
+    // Embed the question with the model the index was built with.
+    let mut warning = None;
+    let mut query_vector = None;
+    let e = &loaded.embedding;
+    if e.dimensions > 0 {
+        let settings = llm.embedding.get();
+        let dims = (settings.provider_id == e.provider_id && settings.model == e.model)
+            .then_some(settings.dimensions)
+            .flatten();
+        let embedded = async {
+            let cfg = llm.registry.get(&e.provider_id)?;
+            if cfg.kind == ProviderKind::Anthropic {
+                return Err(crate::llm::LlmError::Invalid(crate::llm::anthropic::EMBEDDINGS_UNSUPPORTED.into()));
+            }
+            let (_, provider) = llm.provider(&e.provider_id).await?;
+            let text = vec![search::query_text(&e.model, &query)];
+            crate::llm::embed::embed(&llm.client, provider.as_ref(), &e.model, &text, dims, 1, &CancellationToken::new(), |_, _| {}).await
+        }
+        .await;
+        match embedded {
+            Ok(out) if out.vectors.first().is_some_and(|v| v.len() == e.dimensions) => query_vector = out.vectors.into_iter().next(),
+            Ok(out) => {
+                warning = Some(format!(
+                    "The embedding model returned {}-dimensional vectors, the index has {}; searched by keywords only",
+                    out.dims, e.dimensions
+                ))
+            }
+            Err(err) => warning = Some(format!("Could not embed the question ({err}); searched by keywords only")),
+        }
+    }
+
+    // Passages whose file can no longer be shown are dropped (deleted,
+    // renamed, now denied); results are checked once per file.
+    let ws2 = ws.clone();
+    let (root2, course2, query2) = (root.clone(), course.clone(), query.clone());
+    let l2 = loaded.clone();
+    let hits = tauri::async_runtime::spawn_blocking(move || {
+        let mut allowed: HashMap<String, bool> = HashMap::new();
+        let mut accept = |rel: &str| {
+            *allowed
+                .entry(rel.to_string())
+                .or_insert_with(|| crate::llm::context::check_ref(&ws2, &workspace_rel(&root2, &course2, rel)).is_ok())
+        };
+        search::search(&l2, &query2, query_vector.as_deref(), &opts, &mut accept)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let hits: Vec<SearchHit> = hits
+        .into_iter()
+        .map(|h| {
+            let (rel, c) = &loaded.chunks[h.idx];
+            let ch = &c.chunk;
+            SearchHit {
+                path: workspace_rel(&root, &course, rel),
+                kind: ch.kind,
+                anchor: ch.anchor(),
+                heading_path: ch.heading_path.clone(),
+                start: ch.start,
+                end: ch.end,
+                speakers: ch.speakers.clone(),
+                text: ch.text.clone(),
+                tokens: ch.tokens,
+                score: h.score,
+                similarity: h.similarity,
+                vector_rank: h.vector_rank,
+                keyword_rank: h.keyword_rank,
+            }
+        })
+        .collect();
+    Ok(SearchResponse {
+        course: course.display().to_string(),
+        tokens: hits.iter().map(|h| h.tokens).sum(),
+        hits,
+        mode: if query_vector_used(&warning, &loaded) { "hybrid" } else { "keyword" },
+        warning,
+        complete: loaded.complete,
+        stale,
+        chunks_searched: loaded.len(),
+    })
+}
+
+fn query_vector_used(warning: &Option<String>, l: &Loaded) -> bool {
+    warning.is_none() && l.embedding.dimensions > 0
 }

@@ -4,7 +4,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 /**
  * Course index (Phase 4b, R3). Rust owns scanning, embedding and storage
  * (`src-tauri/src/retrieval/`, `<course>/.adrianlm/index/`); this module wraps
- * the commands and events. The UI arrives with R5.
+ * the commands and events, and search (R4). The UI arrives with R5.
  */
 
 export interface EmbeddingId {
@@ -68,8 +68,11 @@ export interface IndexOutcome {
   complete: boolean;
 }
 
-/** `stale`: rebuild needed; `cloud_consent`: ask before sending the course to a cloud embedder. */
-export type IndexErrorCode = "stale" | "cloud_consent" | "running" | "failed";
+/**
+ * `stale`: rebuild needed; `cloud_consent`: ask before sending the course to a
+ * cloud embedder; `no_index`: search before the first indexing.
+ */
+export type IndexErrorCode = "stale" | "cloud_consent" | "running" | "no_index" | "failed";
 
 export class IndexError extends Error {
   constructor(public code: IndexErrorCode, message: string) {
@@ -170,4 +173,61 @@ export function updateIndex(opts: UpdateIndexOptions): {
   })();
   started.catch(() => {});
   return { started, done };
+}
+
+export interface SearchHit {
+  /** Workspace-relative, as cited in links (the media file for transcripts). */
+  path: string;
+  kind: "note" | "transcript";
+  /** Link fragment: heading slug or `t=<seconds>`. */
+  anchor: string | null;
+  headingPath: string[];
+  start: number | null;
+  end: number | null;
+  speakers: string[];
+  text: string;
+  tokens: number;
+  score: number;
+  similarity: number | null;
+  vectorRank: number | null;
+  keywordRank: number | null;
+}
+
+export interface SearchResponse {
+  course: string;
+  hits: SearchHit[];
+  /** `keyword` when the question could not be embedded (see `warning`). */
+  mode: "hybrid" | "keyword";
+  warning: string | null;
+  /** Tokens of all passages. */
+  tokens: number;
+  /** False: the index misses files (a job was cancelled or failed). */
+  complete: boolean;
+  /** Why the index no longer matches the embedding settings, else null. */
+  stale: string | null;
+  chunksSearched: number;
+}
+
+export interface SearchOptions {
+  /** Any file or folder in the course. */
+  path: string;
+  query: string;
+  /** Passages to return (default 8, at most 32). */
+  k?: number;
+  /** Token budget for all passages (default 3500). */
+  budget?: number;
+}
+
+/** Hybrid search of a course index; rejects with an {@link IndexError}. */
+export async function searchCourse(opts: SearchOptions): Promise<SearchResponse> {
+  try {
+    return await invoke<SearchResponse>("index_search", {
+      path: opts.path,
+      query: opts.query,
+      k: opts.k ?? null,
+      budget: opts.budget ?? null,
+    });
+  } catch (err) {
+    throw toIndexError(err);
+  }
 }

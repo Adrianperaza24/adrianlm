@@ -56,6 +56,7 @@ pub fn run() {
 
             // Course index jobs (R3), one per course at a time.
             app.manage(retrieval::commands::IndexJobs::default());
+            app.manage(retrieval::commands::SearchCache::default());
 
             // Assistant chats (L7): per course, global ones in appDataDir/chats.
             app.manage(chats::ChatStore::new(&app_data_dir));
@@ -146,6 +147,7 @@ pub fn run() {
             retrieval::commands::index_status,
             retrieval::commands::index_update,
             retrieval::commands::index_cancel,
+            retrieval::commands::index_search,
             chats::chat_list,
             chats::chat_load,
             chats::chat_append,
