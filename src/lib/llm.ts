@@ -166,10 +166,10 @@ export interface StreamChatOptions {
   onDelta: (delta: string, channel: Channel) => void;
 }
 
-export interface ChatHandle {
+export interface ChatHandle<S = ChatStarted> {
   requestId: string;
   /** Resolves once Rust accepted the request (model used, optional warning). */
-  started: Promise<ChatStarted>;
+  started: Promise<S>;
   /** Resolves when the stream ends (also on cancel); rejects on error. */
   done: Promise<ChatOutcome>;
   cancel: () => Promise<boolean>;
@@ -179,15 +179,42 @@ interface ChunkPayload { requestId: string; delta: string; channel?: Channel }
 interface DonePayload extends ChatOutcome { requestId: string }
 interface ErrorPayload { requestId: string; message: string }
 
+/** Summary step (L5): `map` per transcript part, `reduce` per merge, then `final`. */
+export type SummaryStage = "map" | "reduce" | "final";
+export interface SummaryProgress { stage: SummaryStage; done: number; total: number }
+interface ProgressPayload extends SummaryProgress { requestId: string }
+
+export interface SummaryStarted {
+  model: string;
+  warning: string | null;
+  /** Map steps; 1 when the transcript fits in one request. */
+  parts: number;
+  transcriptTokens: number;
+  contextWindow: number;
+}
+
+export interface SummarizeOptions {
+  providerId: string;
+  model?: string;
+  mediaPath: string;
+  onDelta: (delta: string, channel: Channel) => void;
+  onProgress: (p: SummaryProgress) => void;
+}
+
 function newRequestId(): string {
   return `chat-${crypto.randomUUID()}`;
 }
 
 /**
- * Start a streamed chat. Listeners are attached before the command is sent,
- * so no chunk is missed; they are removed when the stream ends.
+ * Run a streamed request. Listeners are attached before the command is sent,
+ * so no event is missed; they are removed when the stream ends.
  */
-export function streamChat(opts: StreamChatOptions): ChatHandle {
+function startStream<S>(
+  command: string,
+  args: Record<string, unknown>,
+  onDelta: (delta: string, channel: Channel) => void,
+  onProgress?: (p: SummaryProgress) => void,
+): ChatHandle<S> {
   const requestId = newRequestId();
   let resolveDone!: (o: ChatOutcome) => void;
   let rejectDone!: (e: Error) => void;
@@ -202,7 +229,7 @@ export function streamChat(opts: StreamChatOptions): ChatHandle {
   const started = (async () => {
     unlisteners.push(
       await listen<ChunkPayload>("llm:chunk", (e) => {
-        if (e.payload.requestId === requestId) opts.onDelta(e.payload.delta, e.payload.channel ?? "content");
+        if (e.payload.requestId === requestId) onDelta(e.payload.delta, e.payload.channel ?? "content");
       }),
       await listen<DonePayload>("llm:done", (e) => {
         if (e.payload.requestId !== requestId) return;
@@ -216,14 +243,17 @@ export function streamChat(opts: StreamChatOptions): ChatHandle {
         rejectDone(new Error(e.payload.message));
       }),
     );
+    if (onProgress) {
+      unlisteners.push(
+        await listen<ProgressPayload>("llm:progress", (e) => {
+          if (e.payload.requestId !== requestId) return;
+          const { requestId: _id, ...p } = e.payload;
+          onProgress(p);
+        }),
+      );
+    }
     try {
-      return await invoke<ChatStarted>("llm_chat", {
-        requestId,
-        providerId: opts.providerId,
-        model: opts.model ?? null,
-        messages: opts.messages,
-        contextRefs: opts.contextRefs?.length ? opts.contextRefs : null,
-      });
+      return await invoke<S>(command, { requestId, ...args });
     } catch (err) {
       cleanup();
       const e = err instanceof Error ? err : new Error(String(err));
@@ -235,4 +265,28 @@ export function streamChat(opts: StreamChatOptions): ChatHandle {
   started.catch(() => {});
 
   return { requestId, started, done, cancel: () => cancelChat(requestId) };
+}
+
+/** Start a streamed chat. */
+export function streamChat(opts: StreamChatOptions): ChatHandle {
+  return startStream<ChatStarted>(
+    "llm_chat",
+    {
+      providerId: opts.providerId,
+      model: opts.model ?? null,
+      messages: opts.messages,
+      contextRefs: opts.contextRefs?.length ? opts.contextRefs : null,
+    },
+    opts.onDelta,
+  );
+}
+
+/** Summarize a transcript (L5, map-reduce in Rust); the summary streams like a chat reply. */
+export function summarizeTranscript(opts: SummarizeOptions): ChatHandle<SummaryStarted> {
+  return startStream<SummaryStarted>(
+    "llm_summarize_transcript",
+    { providerId: opts.providerId, model: opts.model ?? null, mediaPath: opts.mediaPath },
+    opts.onDelta,
+    opts.onProgress,
+  );
 }

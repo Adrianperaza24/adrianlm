@@ -38,6 +38,7 @@ function MenuItem({ label, hint, onClick }: { label: string; hint?: string; onCl
 
 export function AssistantContextBar({ convKey, conv }: { convKey: string; conv: Conversation }) {
   const attach = useAssistantStore((s) => s.attach);
+  const summarize = useAssistantStore((s) => s.summarize);
   const detach = useAssistantStore((s) => s.detach);
   const selection = useSelectionStore((s) => s.selection);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -158,6 +159,20 @@ export function AssistantContextBar({ convKey, conv }: { convKey: string; conv: 
                   label={t.name}
                   hint={t.visible ? "open" : undefined}
                   onClick={() => add({ kind: "transcript", mediaPath: t.filePath })}
+                />
+              ))}
+              {media.length > 0 && (
+                <div className="px-3 pb-0.5 pt-1 text-[10px] uppercase tracking-wider text-muted">Summarize transcript</div>
+              )}
+              {media.map((t) => (
+                <MenuItem
+                  key={`sum-${t.filePath}`}
+                  label={`Summarize ${t.name}`}
+                  hint="map-reduce"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    summarize(convKey, t.filePath);
+                  }}
                 />
               ))}
               {!selection && notes.length === 0 && media.length === 0 && (

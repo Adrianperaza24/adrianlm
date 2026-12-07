@@ -45,6 +45,7 @@ fn req(model: &str) -> ChatRequest {
     ChatRequest {
         model: model.into(),
         messages: vec![ChatMessage { role: Role::User, content: "hi".into() }],
+        ..Default::default()
     }
 }
 
@@ -136,6 +137,13 @@ fn ollama_body_sets_num_ctx() {
     assert_eq!(b["stream"], true);
     assert_eq!(b["messages"][0]["role"], "user");
     assert!(OllamaNative::new("http://h", None).chat_body(&req("m")).get("options").is_none());
+    assert!(b.get("think").is_none());
+
+    // Output cap and thinking switch (L5 summaries).
+    let capped = ChatRequest { max_tokens: Some(512), think: Some(false), ..req("m") };
+    let b = OllamaNative::new("http://h", None).chat_body(&capped);
+    assert_eq!((b["options"]["num_predict"].clone(), b["think"].clone()), (512.into(), false.into()));
+    assert!(b["options"].get("num_ctx").is_none());
 
     let models = p
         .parse_models(br#"{"models":[{"name":"qwen2.5:14b"},{"name":"llama3.1:8b"}]}"#)
@@ -200,6 +208,10 @@ fn openai_models_and_body() {
         vec!["a", "b"]
     );
     assert!(p.chat_body(&req("m")).get("options").is_none());
+    assert!(p.chat_body(&req("m")).get("max_tokens").is_none());
+    let b = p.chat_body(&ChatRequest { max_tokens: Some(512), think: Some(false), ..req("m") });
+    assert_eq!(b["max_tokens"], 512);
+    assert!(b.get("think").is_none(), "think is Ollama-only");
 }
 
 #[test]
@@ -660,6 +672,7 @@ fn req_with(model: &str, prompt: &str) -> ChatRequest {
     ChatRequest {
         model: model.into(),
         messages: vec![ChatMessage { role: Role::User, content: prompt.into() }],
+        ..Default::default()
     }
 }
 
@@ -678,9 +691,48 @@ async fn live_ollama_answers_from_attached_note() {
     messages.extend(history);
     let p = OllamaNative::new("http://127.0.0.1:11434", Some(16_384));
     let mut text = String::new();
-    stream_chat(&build_client(), &p, &ChatRequest { model, messages }, &CancellationToken::new(), |_, d| text.push_str(d))
+    stream_chat(&build_client(), &p, &ChatRequest { model, messages, ..Default::default() }, &CancellationToken::new(), |_, d| text.push_str(d))
         .await
         .unwrap();
     println!("reply: {text:?}");
     assert!(text.to_uppercase().contains("BLUE HERON"), "{text}");
+}
+
+/// L5 exit criterion: a long lecture summarized on a local 8B model.
+/// `LLM_TEST_TRANSCRIPT=/path/to/x.transcription.json LLM_TEST_MODEL=gemma4:e4b
+///  cargo test --lib live_ollama_summarizes -- --ignored --nocapture`
+#[tokio::test]
+#[ignore]
+async fn live_ollama_summarizes_long_transcript() {
+    use super::summarize::{budget, split_transcript, summarize, HttpCompleter};
+    use std::time::Instant;
+    let model = std::env::var("LLM_TEST_MODEL").expect("set LLM_TEST_MODEL");
+    let path = std::env::var("LLM_TEST_TRANSCRIPT").expect("set LLM_TEST_TRANSCRIPT");
+    let data: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let text = super::context::format_transcript(&data, None, None).unwrap();
+    let b = budget(16_384).unwrap();
+    let parts = split_transcript(&text, b.part);
+    println!("transcript ~{} tokens, {} parts", super::context::estimate_tokens(&text), parts.len());
+
+    let p = OllamaNative::new("http://127.0.0.1:11434", Some(16_384));
+    let mut c = HttpCompleter { client: build_client(), provider: &p, cancel: CancellationToken::new(), no_think: false };
+    let start = Instant::now();
+    let mut summary = String::new();
+    let out = summarize(
+        &mut c,
+        &model,
+        "lecture",
+        &parts,
+        b,
+        &mut |pr| println!("[{:>5.1}s] {:?}", start.elapsed().as_secs_f32(), pr),
+        &mut |ch, d| {
+            if ch == Channel::Content {
+                summary.push_str(d)
+            }
+        },
+    )
+    .await
+    .unwrap();
+    println!("--- {:.1}s, {:?}, no_think fallback: {}\n{summary}", start.elapsed().as_secs_f32(), out, c.no_think);
+    assert!(!out.cancelled && summary.trim_start().starts_with("## Summary"), "{summary}");
 }

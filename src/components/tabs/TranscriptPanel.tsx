@@ -7,6 +7,7 @@ import {
 } from "../../store/transcriptionStore";
 import { useSettingsStore } from "../../store/settingsStore";
 import { useHfTokenStore } from "../../store/hfTokenStore";
+import { summarizeInNewChat } from "../../lib/assistantActions";
 
 interface Props {
   filePath: string;
@@ -163,9 +164,17 @@ export function TranscriptPanel({ filePath, style }: Props) {
               {transcription.language.toUpperCase()}
               {transcription.has_speakers && " · Speaker labels"}
             </span>
+            <button
+              type="button"
+              title="Summarize this transcript with the AI assistant"
+              onClick={() => void summarizeInNewChat(filePath)}
+              className="ml-auto shrink-0 rounded px-1.5 text-xs text-secondary hover:bg-hover hover:text-primary select-none"
+            >
+              Summarize
+            </button>
             {/* Save path — shown after transcription so user knows where the file lives */}
             <span
-              className="ml-auto text-xs text-muted/50 select-all truncate max-w-xs"
+              className="text-xs text-muted/50 select-all truncate max-w-xs"
               title={savePath}
             >
               {savePath}

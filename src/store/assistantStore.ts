@@ -1,6 +1,16 @@
 import { create } from "zustand";
 import type { TabNode } from "flexlayout-react";
-import { streamChat, type Channel, type ChatMessage, type ContextRef, type ContextReport, type Usage } from "../lib/llm";
+import {
+  streamChat,
+  summarizeTranscript,
+  type Channel,
+  type ChatHandle,
+  type ChatMessage,
+  type ContextRef,
+  type ContextReport,
+  type SummaryProgress,
+  type Usage,
+} from "../lib/llm";
 import { useLlmProviderStore } from "./llmProviderStore";
 
 /**
@@ -22,6 +32,10 @@ export interface ChatMsg {
   error?: string;
   model?: string;
   usage?: Usage | null;
+  /** Transcript summary (L5): where the map-reduce is while it runs. */
+  progress?: SummaryProgress | null;
+  /** Summary: number of transcript parts. */
+  parts?: number;
 }
 
 export interface Conversation {
@@ -113,6 +127,8 @@ interface AssistantStore {
   attach: (key: string, ref: ContextRef) => void;
   detach: (key: string, index: number) => void;
   send: (key: string, text: string) => void;
+  /** Summarize a media file's transcript into this conversation (L5). */
+  summarize: (key: string, mediaPath: string) => void;
   stop: (key: string) => void;
   clear: (key: string) => void;
   /** Tab closed: stop any stream and forget the conversation. */
@@ -150,6 +166,40 @@ export const useAssistantStore = create<AssistantStore>((set, get) => {
     if (!p.timer) p.timer = setTimeout(() => flush(key, id), FLUSH_MS);
   };
 
+  /** Append the user message and an empty reply; null (with an error reply) without a provider. */
+  const begin = (key: string, c: Conversation, text: string): ChatMsg | null => {
+    const user: ChatMsg = { id: msgId(), role: "user", content: text, reasoning: "", status: "done" };
+    const reply: ChatMsg = { id: msgId(), role: "assistant", content: "", reasoning: "", status: "streaming" };
+    if (!c.providerId) {
+      patch(key, () => ({
+        messages: [...c.messages, user, { ...reply, status: "error", error: "No provider selected. Add one in AI Providers." }],
+      }));
+      return null;
+    }
+    patch(key, () => ({ messages: [...c.messages, user, reply], warning: null }));
+    return reply;
+  };
+
+  /** Follow a started request until it ends. */
+  const track = <S,>(key: string, replyId: string, h: ChatHandle<S>, onStarted: (s: S) => void) => {
+    cancels.set(key, h.cancel);
+    patch(key, () => ({ requestId: h.requestId }));
+    h.started.then(onStarted).catch(() => {}); // reported through `done`
+    h.done
+      .then((outcome) => {
+        flush(key, replyId);
+        patchMsg(key, replyId, () => ({ status: outcome.cancelled ? "cancelled" : "done", usage: outcome.usage, progress: null }));
+      })
+      .catch((e: unknown) => {
+        flush(key, replyId);
+        patchMsg(key, replyId, () => ({ status: "error", error: e instanceof Error ? e.message : String(e), progress: null }));
+      })
+      .finally(() => {
+        cancels.delete(key);
+        patch(key, (cur) => (cur.requestId === h.requestId ? { requestId: null } : {}));
+      });
+  };
+
   return {
     conversations: {},
 
@@ -174,51 +224,38 @@ export const useAssistantStore = create<AssistantStore>((set, get) => {
       const c = get().conversations[key];
       const body = text.trim();
       if (!c || !body || c.requestId) return;
-
-      const user: ChatMsg = { id: msgId(), role: "user", content: body, reasoning: "", status: "done" };
-      const reply: ChatMsg = { id: msgId(), role: "assistant", content: "", reasoning: "", status: "streaming" };
-      const messages = [...c.messages, user];
-
-      if (!c.providerId) {
-        patch(key, () => ({
-          messages: [...messages, { ...reply, status: "error", error: "No provider selected. Add one in AI Providers." }],
-        }));
-        return;
-      }
-
+      const reply = begin(key, c, body);
+      if (!reply) return;
       const h = streamChat({
-        providerId: c.providerId,
+        providerId: c.providerId!,
         model: c.model ?? undefined,
-        messages: historyFor(messages),
+        // The new user message; the empty reply is left out.
+        messages: historyFor(get().conversations[key].messages),
         contextRefs: c.attachments,
         onDelta: (delta, channel) => queue(key, reply.id, delta, channel),
       });
-      cancels.set(key, h.cancel);
-      patch(key, () => ({ messages: [...messages, reply], requestId: h.requestId, warning: null }));
+      track(key, reply.id, h, (s) => {
+        patchMsg(key, reply.id, () => ({ model: s.model }));
+        patch(key, () => ({ lastContext: s.context, ...(s.warning ? { warning: s.warning } : {}) }));
+      });
+    },
 
-      h.started
-        .then((s) => {
-          patchMsg(key, reply.id, () => ({ model: s.model }));
-          patch(key, () => ({ lastContext: s.context, ...(s.warning ? { warning: s.warning } : {}) }));
-        })
-        .catch(() => {}); // reported through `done`
-
-      h.done
-        .then((outcome) => {
-          flush(key, reply.id);
-          patchMsg(key, reply.id, () => ({
-            status: outcome.cancelled ? "cancelled" : "done",
-            usage: outcome.usage,
-          }));
-        })
-        .catch((e: unknown) => {
-          flush(key, reply.id);
-          patchMsg(key, reply.id, () => ({ status: "error", error: e instanceof Error ? e.message : String(e) }));
-        })
-        .finally(() => {
-          cancels.delete(key);
-          patch(key, (cur) => (cur.requestId === h.requestId ? { requestId: null } : {}));
-        });
+    summarize: (key, mediaPath) => {
+      const c = get().conversations[key];
+      if (!c || c.requestId) return;
+      const reply = begin(key, c, `Summarize the transcript of ${baseName(mediaPath)}`);
+      if (!reply) return;
+      const h = summarizeTranscript({
+        providerId: c.providerId!,
+        model: c.model ?? undefined,
+        mediaPath,
+        onDelta: (delta, channel) => queue(key, reply.id, delta, channel),
+        onProgress: (progress) => patchMsg(key, reply.id, () => ({ progress })),
+      });
+      track(key, reply.id, h, (s) => {
+        patchMsg(key, reply.id, () => ({ model: s.model, parts: s.parts }));
+        if (s.warning) patch(key, () => ({ warning: s.warning }));
+      });
     },
 
     stop: (key) => {

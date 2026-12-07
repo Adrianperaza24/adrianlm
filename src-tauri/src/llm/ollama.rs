@@ -27,8 +27,18 @@ impl OllamaNative {
             "messages": req.messages,
             "stream": true,
         });
+        let mut options = serde_json::Map::new();
         if let Some(n) = self.num_ctx {
-            body["options"] = json!({ "num_ctx": n });
+            options.insert("num_ctx".into(), json!(n));
+        }
+        if let Some(n) = req.max_tokens {
+            options.insert("num_predict".into(), json!(n));
+        }
+        if !options.is_empty() {
+            body["options"] = Value::Object(options);
+        }
+        if let Some(t) = req.think {
+            body["think"] = json!(t);
         }
         body
     }

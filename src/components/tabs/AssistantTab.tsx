@@ -6,6 +6,8 @@ import { useLlmProviderStore } from "../../store/llmProviderStore";
 import { listModels } from "../../lib/llm";
 import { executeCommand } from "../../commands/commandRegistry";
 import { AssistantContextBar } from "./AssistantContextBar";
+import { insertIntoNote, useNoteTarget } from "../../store/noteEditorStore";
+import type { SummaryProgress } from "../../lib/llm";
 
 /**
  * Assistant tab (roadmap L3). All state lives in `assistantStore`, keyed by
@@ -18,13 +20,72 @@ const selectClass =
 function formatUsage(m: ChatMsg): string | null {
   const parts: string[] = [];
   if (m.model) parts.push(m.model);
+  if (m.parts && m.parts > 1) parts.push(`${m.parts} parts`);
   if (m.usage?.outputTokens != null) parts.push(`${m.usage.outputTokens} tokens`);
   if (m.status === "cancelled") parts.push("stopped");
   return parts.length ? parts.join(" · ") : null;
 }
 
+/** Status line for a running transcript summary. */
+export function progressLabel(p: SummaryProgress): string {
+  switch (p.stage) {
+    case "map":
+      return p.done < p.total ? `Reading part ${p.done + 1} of ${p.total}…` : `Read all ${p.total} parts`;
+    case "reduce":
+      return p.done < p.total ? `Merging notes ${p.done + 1} of ${p.total}…` : "Notes merged";
+    case "final":
+      return "Writing the summary…";
+  }
+}
+
+const baseName = (p: string) => p.split("/").pop() ?? p;
+
+function MessageActions({ content }: { content: string }) {
+  const target = useNoteTarget();
+  const [note, setNote] = useState<string | null>(null);
+  useEffect(() => {
+    if (!note) return;
+    const t = setTimeout(() => setNote(null), 2500);
+    return () => clearTimeout(t);
+  }, [note]);
+
+  const btn = "rounded px-1.5 py-0.5 text-[11px] text-muted hover:bg-hover hover:text-primary disabled:opacity-40 disabled:hover:bg-transparent";
+  return (
+    <div className="flex items-center gap-1">
+      <button
+        type="button"
+        className={btn}
+        disabled={!target}
+        title={target ? `Insert at the cursor in ${baseName(target.path)}` : "Open a note and click where the text should go"}
+        // Keep focus (and the note's cursor) where it is.
+        onMouseDown={(e) => e.preventDefault()}
+        onClick={() => {
+          const path = insertIntoNote(content);
+          setNote(path ? `Inserted into ${baseName(path)}` : "No note to insert into");
+        }}
+      >
+        Insert into note
+      </button>
+      <button
+        type="button"
+        className={btn}
+        onClick={() =>
+          navigator.clipboard.writeText(content).then(
+            () => setNote("Copied"),
+            () => setNote("Copy failed"),
+          )
+        }
+      >
+        Copy
+      </button>
+      {note && <span role="status" className="text-[11px] text-muted">{note}</span>}
+    </div>
+  );
+}
+
 function AssistantMessage({ m }: { m: ChatMsg }) {
   const thinking = m.status === "streaming" && !m.content;
+  const p = m.status === "streaming" && !m.content ? m.progress : null;
   return (
     <div className="flex flex-col gap-1.5">
       {m.reasoning && (
@@ -41,11 +102,25 @@ function AssistantMessage({ m }: { m: ChatMsg }) {
           <MarkdownRenderer content={m.content} />
         </div>
       ) : (
-        m.status === "streaming" && !m.reasoning && <span className="text-xs text-muted animate-pulse">Waiting for the model…</span>
+        m.status === "streaming" &&
+        !m.reasoning &&
+        (p ? (
+          <div className="flex flex-col gap-1">
+            <span className="text-xs text-muted animate-pulse">{progressLabel(p)}</span>
+            {p.stage === "map" && p.total > 1 && (
+              <div className="h-1 w-40 overflow-hidden rounded-full bg-overlay">
+                <div className="h-full rounded-full bg-accent transition-all" style={{ width: `${(p.done / p.total) * 100}%` }} />
+              </div>
+            )}
+          </div>
+        ) : (
+          <span className="text-xs text-muted animate-pulse">Waiting for the model…</span>
+        ))
       )}
       {m.status === "error" && (
         <p role="alert" className="text-xs text-red-400 break-words">{m.error}</p>
       )}
+      {m.status !== "streaming" && m.content.trim() && <MessageActions content={m.content} />}
       {m.status !== "streaming" && formatUsage(m) && (
         <span className="text-[11px] text-muted">{formatUsage(m)}</span>
       )}
@@ -181,7 +256,7 @@ export function AssistantTab({ node }: { node: TabNode }) {
                 </button>
               </>
             ) : (
-              <span>Ask anything. Enter sends, Shift+Enter adds a line.</span>
+              <span>Ask anything, or summarize a transcript from + Attach. Enter sends, Shift+Enter adds a line.</span>
             )}
           </div>
         ) : (

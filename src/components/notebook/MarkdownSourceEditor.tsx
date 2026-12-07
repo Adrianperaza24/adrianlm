@@ -1,13 +1,53 @@
-import { useEffect, useRef, useState } from "react";
+import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from "react";
 
 interface MarkdownSourceEditorProps {
   content: string;
   onChange: (value: string) => void;
 }
 
-export function MarkdownSourceEditor({ content, onChange }: MarkdownSourceEditorProps) {
+export interface MarkdownSourceEditorHandle {
+  /** Insert Markdown at the cursor as its own block (blank lines around it). */
+  insertMarkdown: (markdown: string) => boolean;
+}
+
+/** `text` inserted between `before` and `after`, separated by blank lines. */
+export function insertBlock(before: string, text: string, after: string): { value: string; caret: number } {
+  const lead = before === "" || before.endsWith("\n\n") ? "" : before.endsWith("\n") ? "\n" : "\n\n";
+  const trail = after === "" ? "\n" : after.startsWith("\n\n") ? "" : after.startsWith("\n") ? "\n" : "\n\n";
+  const block = lead + text.trim() + trail;
+  return { value: before + block + after, caret: before.length + block.length };
+}
+
+export const MarkdownSourceEditor = forwardRef<MarkdownSourceEditorHandle, MarkdownSourceEditorProps>(function MarkdownSourceEditor(
+  { content, onChange },
+  ref,
+) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const [val, setVal] = useState(content);
+  const valRef = useRef(val);
+  valRef.current = val;
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      insertMarkdown: (markdown) => {
+        const ta = textareaRef.current;
+        if (!ta) return false;
+        const cur = valRef.current;
+        const start = ta.selectionStart ?? cur.length;
+        const end = ta.selectionEnd ?? start;
+        const { value, caret } = insertBlock(cur.slice(0, start), markdown, cur.slice(end));
+        setVal(value);
+        onChange(value);
+        requestAnimationFrame(() => {
+          ta.focus();
+          ta.selectionStart = ta.selectionEnd = caret;
+        });
+        return true;
+      },
+    }),
+    [onChange],
+  );
 
   useEffect(() => {
     setVal(content);
@@ -65,4 +105,4 @@ export function MarkdownSourceEditor({ content, onChange }: MarkdownSourceEditor
       </div>
     </div>
   );
-}
+});

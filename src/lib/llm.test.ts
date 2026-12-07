@@ -16,7 +16,7 @@ function emit(name: string, payload: unknown) {
   listeners.get(name)?.forEach((h) => h({ payload }));
 }
 
-const { streamChat, listModels, testConnection, saveProvider, deleteProvider, wouldClearKey, urlOrigin } = await import("./llm");
+const { streamChat, summarizeTranscript, listModels, testConnection, saveProvider, deleteProvider, wouldClearKey, urlOrigin } = await import("./llm");
 const { useLlmProviderStore } = await import("../store/llmProviderStore");
 
 beforeEach(() => listeners.clear());
@@ -68,6 +68,38 @@ describe("llm commands", () => {
     });
     const h2 = streamChat({ providerId: "p", messages: [], onDelta: () => {} });
     await expect(h2.done).rejects.toThrow("Unknown provider");
+    expect([...listeners.values()].every((s) => s.size === 0)).toBe(true);
+  });
+
+  it("summarizeTranscript reports progress, streams the summary and cleans up", async () => {
+    const started = { model: "m", warning: null, parts: 3, transcriptTokens: 15000, contextWindow: 16384 };
+    mockCommands({ llm_summarize_transcript: () => started });
+    const progress: unknown[] = [];
+    let text = "";
+    const h = summarizeTranscript({
+      providerId: "ollama",
+      mediaPath: "/w/lecture.mp4",
+      onDelta: (d) => (text += d),
+      onProgress: (p) => progress.push(p),
+    });
+    expect(await h.started).toEqual(started);
+    expect(callsTo("llm_summarize_transcript")[0]).toEqual({
+      requestId: h.requestId,
+      providerId: "ollama",
+      model: null,
+      mediaPath: "/w/lecture.mp4",
+    });
+    emit("llm:progress", { requestId: h.requestId, stage: "map", done: 0, total: 3 });
+    emit("llm:progress", { requestId: "other", stage: "map", done: 2, total: 3 });
+    emit("llm:progress", { requestId: h.requestId, stage: "final", done: 0, total: 1 });
+    emit("llm:chunk", { requestId: h.requestId, delta: "## Summary", channel: "content" });
+    emit("llm:done", { requestId: h.requestId, finishReason: "stop", usage: null, cancelled: false });
+    await h.done;
+    expect(progress).toEqual([
+      { stage: "map", done: 0, total: 3 },
+      { stage: "final", done: 0, total: 1 },
+    ]);
+    expect(text).toBe("## Summary");
     expect([...listeners.values()].every((s) => s.size === 0)).toBe(true);
   });
 });

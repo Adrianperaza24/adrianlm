@@ -170,3 +170,54 @@ describe("attachments (L4)", () => {
     expect(sameRef({ kind: "file", path: "/a" }, { kind: "transcript", mediaPath: "/a" })).toBe(false);
   });
 });
+
+describe("transcript summary (L5)", () => {
+  it("adds a request and a reply that shows progress, then the summary", async () => {
+    mockCommands({
+      llm_summarize_transcript: () => ({ model: "gemma4:e4b", warning: null, parts: 5, transcriptTokens: 25000, contextWindow: 16384 }),
+    });
+    const s = useAssistantStore.getState();
+    s.ensure("k");
+    s.summarize("k", "/w/course/lecture 3.mp4");
+    await tick(0);
+    const reqId = conv("k").requestId!;
+    expect(callsTo("llm_summarize_transcript")[0]).toMatchObject({ providerId: "ollama", model: "gemma4:e4b", mediaPath: "/w/course/lecture 3.mp4" });
+    expect(conv("k").messages[0]).toMatchObject({ role: "user", content: "Summarize the transcript of lecture 3.mp4" });
+
+    s.summarize("k", "/w/other.mp4"); // ignored while running
+    expect(conv("k").messages).toHaveLength(2);
+
+    emit("llm:progress", { requestId: reqId, stage: "map", done: 2, total: 5 });
+    await tick(0);
+    expect(conv("k").messages[1]).toMatchObject({ status: "streaming", parts: 5, progress: { stage: "map", done: 2, total: 5 } });
+
+    emit("llm:chunk", { requestId: reqId, delta: "## Summary\n", channel: "content" });
+    emit("llm:done", { requestId: reqId, finishReason: "stop", usage: { inputTokens: 30000, outputTokens: 4000 }, cancelled: false });
+    await tick(0);
+    expect(conv("k").messages[1]).toMatchObject({ status: "done", content: "## Summary\n", progress: null, model: "gemma4:e4b" });
+    expect(conv("k").requestId).toBeNull();
+
+    // A follow-up question sees the summary in the history.
+    mockCommands({ llm_chat: () => ({ model: "m", warning: null }) });
+    s.send("k", "What was the deadline?");
+    await tick(0);
+    expect(callsTo("llm_chat")[0].messages).toEqual([
+      { role: "user", content: "Summarize the transcript of lecture 3.mp4" },
+      { role: "assistant", content: "## Summary\n" },
+      { role: "user", content: "What was the deadline?" },
+    ]);
+  });
+
+  it("a missing transcript is an error on the reply", async () => {
+    mockCommands({
+      llm_summarize_transcript: () => {
+        throw new Error("No transcript yet; transcribe the file first");
+      },
+    });
+    const s = useAssistantStore.getState();
+    s.ensure("k");
+    s.summarize("k", "/w/a.mp4");
+    await tick(0);
+    expect(conv("k").messages[1]).toMatchObject({ status: "error", error: "No transcript yet; transcribe the file first" });
+  });
+});
