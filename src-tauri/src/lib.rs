@@ -4,6 +4,7 @@ mod commands;
 mod course;
 mod file_index;
 mod file_ops;
+mod llm;
 mod media_server;
 mod playback;
 mod transcript;
@@ -41,6 +42,9 @@ pub fn run() {
 
             // Media resume positions (P1), Rust-owned appDataDir/playback.json.
             app.manage(playback::PlaybackStore::load(&app_data_dir, playback::now_secs()));
+
+            // LLM bridge (L1). Provider list is Rust-owned appDataDir/llm_providers.json.
+            app.manage(llm::LlmState::new(llm::config::load(&app_data_dir)));
 
             let layout_path = app_data_dir.join("layout.json");
             if !layout_path.exists() {
@@ -104,6 +108,11 @@ pub fn run() {
             commands::seed_default_templates,
             commands::get_templates,
             commands::apply_template,
+            llm::commands::llm_list_providers,
+            llm::commands::llm_list_models,
+            llm::commands::llm_test_connection,
+            llm::commands::llm_chat,
+            llm::commands::llm_cancel,
         ])
         .run(tauri::generate_context!())
         .expect("error while running AdrianLM");
