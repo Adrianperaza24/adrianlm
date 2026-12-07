@@ -6,6 +6,9 @@ import { useLlmProviderStore } from "../../store/llmProviderStore";
 import { listModels } from "../../lib/llm";
 import { executeCommand } from "../../commands/commandRegistry";
 import { AssistantContextBar } from "./AssistantContextBar";
+import { AssistantHistory } from "./AssistantHistory";
+import { chatTabName, defaultChatScope, patchTabConfig } from "../../lib/assistantActions";
+import { sameScope, type ChatScope } from "../../lib/chats";
 import { insertIntoNote, useNoteTarget } from "../../store/noteEditorStore";
 import type { SummaryProgress } from "../../lib/llm";
 
@@ -131,7 +134,7 @@ function AssistantMessage({ m }: { m: ChatMsg }) {
 export function AssistantTab({ node }: { node: TabNode }) {
   const key = conversationKey(node);
   const conv = useAssistantStore((s) => s.conversations[key]);
-  const { ensure, setProvider, setModel, send, stop, clear } = useAssistantStore();
+  const { ensure, setProvider, setModel, send, stop, clear, setScope, openChat } = useAssistantStore();
   const { providers, loaded, load } = useLlmProviderStore();
 
   const [draft, setDraft] = useState("");
@@ -148,6 +151,47 @@ export function AssistantTab({ node }: { node: TabNode }) {
   useEffect(() => {
     if (loaded) ensure(key);
   }, [loaded, key, ensure]);
+
+  // Saved chat (L7): after a restart the conversation is gone from memory;
+  // the tab config still names its chat, so load it. A new tab gets the
+  // course of the file being worked on.
+  const cfg = node.getConfig() as { chatId?: unknown; scope?: ChatScope } | undefined;
+  const restoring = useRef(false);
+  useEffect(() => {
+    if (!conv || conv.scope || restoring.current) return;
+    restoring.current = true;
+    const savedScope = cfg?.scope;
+    const savedId = typeof cfg?.chatId === "string" ? cfg.chatId : null;
+    if (savedScope && (savedScope.kind === "global" || savedScope.kind === "course")) {
+      setScope(key, savedScope);
+      if (savedId && conv.messages.length === 0) {
+        openChat(key, savedScope, savedId)
+          .catch(() => {}) // deleted or moved: start empty in the same course
+          .finally(() => (restoring.current = false));
+        return;
+      }
+      restoring.current = false;
+    } else {
+      defaultChatScope()
+        .then((s) => setScope(key, s))
+        .finally(() => (restoring.current = false));
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [conv?.scope, key]);
+
+  // Keep the tab config pointing at the current chat, so it survives restarts.
+  const chatId = conv?.chatId ?? null;
+  const scope = conv?.scope ?? null;
+  const title = conv?.title ?? null;
+  useEffect(() => {
+    if (!scope || restoring.current) return;
+    const curId = typeof cfg?.chatId === "string" ? cfg.chatId : null;
+    const name = chatTabName(title);
+    const nodeName = (node as { getName?: () => string }).getName?.();
+    if (curId === chatId && sameScope(cfg?.scope ?? null, scope) && nodeName === name) return;
+    patchTabConfig(node, { chatId, scope }, name);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [chatId, scope, title]);
 
   // A conversation created before any provider existed: adopt the first one.
   useEffect(() => {
@@ -218,6 +262,7 @@ export function AssistantTab({ node }: { node: TabNode }) {
             <option key={m} value={m} />
           ))}
         </datalist>
+        <AssistantHistory convKey={key} conv={conv} />
         <button
           type="button"
           title="New chat"

@@ -74,7 +74,7 @@ fn has_marker(dir: &Path) -> bool {
 
 /// Creates `<course>/.adrianlm/` if missing and returns it. Guarded, so a
 /// marker that is a symlink out of the workspace is refused.
-fn ensure_marker(ws: &WorkspaceState, course: &Path) -> Result<PathBuf, String> {
+pub(crate) fn ensure_marker(ws: &WorkspaceState, course: &Path) -> Result<PathBuf, String> {
     let marker = ws.resolve_in_root(course.join(MARKER_DIR), PathMode::New)?;
     std::fs::create_dir_all(&marker)
         .map_err(|e| format!("Cannot create course folder \"{}\": {}", marker.display(), e))?;
