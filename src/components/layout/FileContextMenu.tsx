@@ -13,7 +13,9 @@ export type ContextMenuAction =
   | { type: "reveal-in-finder" }
   | { type: "copy-path" }
   | { type: "copy-relative-path" }
-  | { type: "seed-templates" };
+  | { type: "seed-templates" }
+  | { type: "mark-course" }
+  | { type: "open-course-whiteboard" };
 
 export interface TargetItem {
   path: string;
@@ -74,7 +76,7 @@ export function FileContextMenu({
   const isRoot = !target;
 
   const menuWidth = 200;
-  const menuHeight = isFolder ? 270 : 210;
+  const menuHeight = isFolder ? (isRoot ? 300 : 330) : 210;
 
   let x = position.x;
   let y = position.y;
@@ -203,6 +205,32 @@ export function FileContextMenu({
               </div>
             )}
           </div>
+
+          <div className="h-px bg-subtle my-1" />
+
+          {/* Course (roadmap §4): the workspace root is a course by default. */}
+          {!isRoot && (
+            <button
+              className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-hover hover:text-primary transition-colors"
+              onClick={() => handleAction({ type: "mark-course" })}
+            >
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5">
+                <path d="M1.5 6L8 3l6.5 3L8 9z" />
+                <path d="M4 7.5V11c1 1 2.5 1.5 4 1.5s3-.5 4-1.5V7.5" />
+              </svg>
+              Mark as Course
+            </button>
+          )}
+          <button
+            className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-hover hover:text-primary transition-colors"
+            onClick={() => handleAction({ type: "open-course-whiteboard" })}
+          >
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5">
+              <rect x="2" y="2.5" width="12" height="8.5" rx="1" />
+              <path d="M5 14l3-3 3 3M4.5 8.5l2-2 1.5 1.5 3-3" />
+            </svg>
+            Open Course Whiteboard
+          </button>
 
           <div className="h-px bg-subtle my-1" />
         </>

@@ -8,6 +8,7 @@ import { TemplateMenu } from "./TemplateMenu";
 import { FileContextMenu, type ContextMenuAction, type TargetItem } from "./FileContextMenu";
 import { DeleteConfirmModal } from "./DeleteConfirmModal";
 import { PromptModal } from "./PromptModal";
+import { ensureCourseWhiteboard, markCourse } from "../../lib/course";
 import {
   getTemplates,
   createEmptyFile,
@@ -243,6 +244,24 @@ export function FilePanel() {
         if (rootPath && target) {
           const rel = getRelativePath(rootPath, target.path);
           await navigator.clipboard.writeText(rel);
+        }
+        break;
+
+      case "mark-course":
+        if (target?.isDir) {
+          try {
+            await markCourse(target.path);
+          } catch (err) {
+            console.error("[FilePanel] Failed to mark course:", err);
+          }
+        }
+        break;
+
+      case "open-course-whiteboard":
+        try {
+          openFile(await ensureCourseWhiteboard(targetDir!));
+        } catch (err) {
+          console.error("[FilePanel] Failed to open course whiteboard:", err);
         }
         break;
 
