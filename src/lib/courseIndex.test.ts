@@ -16,7 +16,7 @@ function emit(name: string, payload: unknown) {
   listeners.get(name)?.forEach((h) => h({ payload }));
 }
 
-const { updateIndex, indexStatus, cancelIndex, IndexError } = await import("./courseIndex");
+const { updateIndex, indexStatus, cancelIndex, searchCourse, IndexError } = await import("./courseIndex");
 
 const outcome = {
   files: 3, chunks: 40, filesIndexed: 1, filesUnchanged: 2, filesRemoved: 0,
@@ -74,5 +74,21 @@ describe("course index (R3)", () => {
     expect(callsTo("index_update").slice(-1)[0]).toEqual({ path: "/w/LA", rebuild: true, allowCloud: true });
     emit("index:error", { course: "/w/LA", code: "stale", message: "rebuild" });
     await expect(h2.done).rejects.toMatchObject({ code: "stale", message: "rebuild" });
+  });
+
+  it("searches with the argument names Rust expects and maps errors", async () => {
+    const response = { course: "/w/LA", hits: [], mode: "keyword", warning: "offline", tokens: 0, complete: true, stale: null, chunksSearched: 12 };
+    mockCommands({ index_search: () => response });
+    expect(await searchCourse({ path: "/w/LA/a.md", query: "SVD" })).toEqual(response);
+    expect(await searchCourse({ path: "/w/LA", query: "q", k: 3, budget: 500 })).toEqual(response);
+    expect(callsTo("index_search")).toEqual([
+      { path: "/w/LA/a.md", query: "SVD", k: null, budget: null },
+      { path: "/w/LA", query: "q", k: 3, budget: 500 },
+    ]);
+
+    mockCommands({ index_search: () => Promise.reject({ code: "no_index", message: "index first" }) });
+    const err = await searchCourse({ path: "/w/LA", query: "q" }).catch((e) => e);
+    expect(err).toBeInstanceOf(IndexError);
+    expect(err).toMatchObject({ code: "no_index", message: "index first" });
   });
 });
