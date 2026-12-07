@@ -1,5 +1,6 @@
 use tauri::Manager;
 
+mod chats;
 mod commands;
 mod course;
 mod file_index;
@@ -51,6 +52,9 @@ pub fn run() {
                 llm::config::load(&app_data_dir),
                 std::sync::Arc::new(llm::secrets::KeychainStore),
             )));
+
+            // Assistant chats (L7): per course, global ones in appDataDir/chats.
+            app.manage(chats::ChatStore::new(&app_data_dir));
 
             let layout_path = app_data_dir.join("layout.json");
             if !layout_path.exists() {
@@ -131,6 +135,11 @@ pub fn run() {
             llm::commands::llm_preview_context,
             llm::commands::llm_summarize_transcript,
             llm::commands::llm_cancel,
+            chats::chat_list,
+            chats::chat_load,
+            chats::chat_append,
+            chats::chat_rename,
+            chats::chat_delete,
             hf_token::hf_token_status,
             hf_token::hf_token_set,
             hf_token::hf_token_clear,
