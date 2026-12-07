@@ -310,6 +310,20 @@ fn check_raw(path: &Path, allow_parent_dir: bool) -> Result<(), PathError> {
     Ok(())
 }
 
+/// Test workspace for other modules: `base/{root, appdata}` with `root` set
+/// as the workspace. Returns (guard, canonical root, state).
+#[cfg(test)]
+pub(crate) fn test_workspace() -> (tempfile::TempDir, PathBuf, WorkspaceState) {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let (root, app_data) = (base.join("root"), base.join("appdata"));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&app_data).unwrap();
+    let ws = WorkspaceState::new(&app_data).unwrap();
+    ws.set_root(&root).unwrap();
+    (tmp, root, ws)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

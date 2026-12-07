@@ -3,8 +3,10 @@ use tauri::Manager;
 mod commands;
 mod course;
 mod file_index;
+mod file_ops;
 mod media_server;
 mod playback;
+mod transcript;
 mod workspace;
 
 pub fn run() {
