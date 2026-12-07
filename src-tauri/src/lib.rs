@@ -2,6 +2,7 @@ use tauri::Manager;
 
 mod commands;
 mod media_server;
+mod playback;
 mod workspace;
 
 pub fn run() {
@@ -33,6 +34,9 @@ pub fn run() {
             let media_info = media_server::start(workspace.clone());
             app.manage(media_info);
             app.manage(workspace);
+
+            // Media resume positions (P1), Rust-owned appDataDir/playback.json.
+            app.manage(playback::PlaybackStore::load(&app_data_dir, playback::now_secs()));
 
             let layout_path = app_data_dir.join("layout.json");
             if !layout_path.exists() {
@@ -76,6 +80,8 @@ pub fn run() {
             commands::get_managed_python_path,
             commands::setup_python_env,
             commands::get_media_server_info,
+            commands::get_playback_position,
+            commands::save_playback_position,
             commands::read_file_text,
             commands::write_file_text,
             commands::create_excalidraw_asset,

@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use crate::media_server::MediaServerInfo;
+use crate::playback::{now_secs, PlaybackStore};
 use crate::workspace::{validate_name, PathMode, WorkspaceState};
 
 type Ws<'a> = tauri::State<'a, WorkspaceState>;
@@ -723,6 +724,33 @@ pub fn probe_python(app: tauri::AppHandle, python_path: Option<String>) -> serde
 #[tauri::command]
 pub fn get_media_server_info(state: tauri::State<'_, MediaServerInfo>) -> MediaServerInfo {
     state.inner().clone()
+}
+
+/// Saved resume position (seconds) for a media file, if any (P1).
+/// Sync command: runs in order with `save_playback_position`, so a position
+/// saved when a tab closes is read back when it reopens (tab move).
+#[tauri::command]
+pub fn get_playback_position(
+    ws: Ws<'_>,
+    store: tauri::State<'_, PlaybackStore>,
+    file_path: String,
+) -> Result<Option<f64>, String> {
+    let media = ws.resolve_in_root(&file_path, PathMode::Existing)?;
+    Ok(store.get(&path_string(&media)))
+}
+
+/// Records the playback position of a media file (P1). `duration` lets Rust
+/// drop the entry when playback is within 5 s of the end.
+#[tauri::command]
+pub fn save_playback_position(
+    ws: Ws<'_>,
+    store: tauri::State<'_, PlaybackStore>,
+    file_path: String,
+    seconds: f64,
+    duration: Option<f64>,
+) -> Result<(), String> {
+    let media = ws.resolve_in_root(&file_path, PathMode::Existing)?;
+    store.report(path_string(&media), seconds, duration, now_secs())
 }
 
 
