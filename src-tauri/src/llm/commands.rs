@@ -6,6 +6,8 @@
 //! - `llm:done`  `{ requestId, finishReason, usage, cancelled }`
 //! - `llm:error` `{ requestId, message }`
 //!
+//! - `llm:progress` `{ requestId, stage, done, total }` (summaries only)
+//!
 //! Exactly one of `llm:done` / `llm:error` ends every accepted request.
 
 use std::time::Instant;
@@ -14,7 +16,8 @@ use serde::Serialize;
 use tauri::Emitter;
 use tokio_util::sync::CancellationToken;
 
-use super::config::ProviderConfig;
+use super::config::{ProviderConfig, ProviderKind};
+use super::summarize::{self, HttpCompleter, Progress};
 use super::context::{self, ContextRef, ContextReport};
 use super::registry::{KeyUpdate, ProviderInput, SaveResult};
 use crate::workspace::WorkspaceState;
@@ -180,18 +183,11 @@ pub async fn llm_chat(
             .to_string()
     });
 
-    let token = CancellationToken::new();
-    {
-        let mut active = llm.active.lock().map_err(|_| "request table unavailable")?;
-        if active.contains_key(&request_id) {
-            return Err(LlmError::Invalid(format!("Request {request_id} is already running")).into());
-        }
-        active.insert(request_id.clone(), token.clone());
-    }
+    let token = register(&llm, &request_id)?;
 
     let client = llm.client.clone();
     let active = llm.active.clone();
-    let req = ChatRequest { model: model.clone(), messages };
+    let req = ChatRequest { model: model.clone(), messages, ..Default::default() };
 
     tauri::async_runtime::spawn(async move {
         // Removes the entry however the task ends.
@@ -211,6 +207,129 @@ pub async fn llm_chat(
     });
 
     Ok(ChatStarted { model, warning, context })
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SummaryStarted {
+    pub model: String,
+    pub warning: Option<String>,
+    /// Map steps (1: the transcript fits in one request).
+    pub parts: usize,
+    /// Estimated transcript size.
+    pub transcript_tokens: usize,
+    pub context_window: usize,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProgressEvent<'a> {
+    request_id: &'a str,
+    #[serde(flatten)]
+    progress: Progress,
+}
+
+/// Summarize a media file's transcript (L5): map-reduce in the background.
+/// Progress arrives as `llm:progress`, the summary itself as `llm:chunk`,
+/// then `llm:done` / `llm:error` as for a chat. `llm_cancel` stops it.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn llm_summarize_transcript(
+    app: tauri::AppHandle,
+    llm: Llm<'_>,
+    ws: tauri::State<'_, WorkspaceState>,
+    jobs: tauri::State<'_, TranscriptionJobs>,
+    request_id: String,
+    provider_id: String,
+    model: Option<String>,
+    media_path: String,
+) -> Result<SummaryStarted, String> {
+    validate_request_id(&request_id)?;
+    let (cfg, provider) = llm.provider(&provider_id).await?;
+    let window = cfg.num_ctx.map(|n| n as usize).unwrap_or(context::DEFAULT_CONTEXT_WINDOW);
+    // Ollama without a configured window would use its own (often 4096) and
+    // silently cut the parts; pin it to the window the parts are sized for.
+    let provider = if cfg.kind == ProviderKind::OllamaNative && cfg.num_ctx.is_none() {
+        super::provider_for(&ProviderConfig { num_ctx: Some(window as u32), ..cfg.clone() }, None)
+    } else {
+        provider
+    };
+    let budget = summarize::budget(window)?;
+    let model = model
+        .filter(|m| !m.trim().is_empty())
+        .or_else(|| cfg.default_model.clone())
+        .ok_or_else(|| LlmError::Invalid("No model selected".into()))?;
+
+    let ws = ws.inner().clone();
+    let (title, text) = tauri::async_runtime::spawn_blocking(move || -> Result<(String, String), String> {
+        let (abs, _) = context::resolve_for_context(&ws, std::path::Path::new(&media_path))?;
+        let data = crate::transcript::read_transcript(&ws, &abs)
+            .map_err(|_| "No transcript yet; transcribe the file first".to_string())?;
+        let text = context::format_transcript(&data, None, None)?;
+        let title = abs.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        Ok((title, text))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let parts = summarize::split_transcript(&text, budget.part);
+    if parts.is_empty() {
+        return Err("The transcript is empty".into());
+    }
+
+    let warning = (is_local(&cfg) && transcription_running(&jobs)).then(|| {
+        "A transcription is running; a local model will compete with it for memory and may be slow."
+            .to_string()
+    });
+    let token = register(&llm, &request_id)?;
+    let started = SummaryStarted {
+        model: model.clone(),
+        warning,
+        parts: parts.len(),
+        transcript_tokens: context::estimate_tokens(&text),
+        context_window: window,
+    };
+
+    let client = llm.client.clone();
+    let active = llm.active.clone();
+    tauri::async_runtime::spawn(async move {
+        let _guard = ActiveGuard { active, id: request_id.clone() };
+        let mut completer = HttpCompleter { client, provider: provider.as_ref(), cancel: token, no_think: false };
+        let result = summarize::summarize(
+            &mut completer,
+            &model,
+            &title,
+            &parts,
+            budget,
+            &mut |progress| {
+                let _ = app.emit("llm:progress", ProgressEvent { request_id: &request_id, progress });
+            },
+            &mut |channel, delta| {
+                let _ = app.emit("llm:chunk", ChunkEvent { request_id: &request_id, delta, channel });
+            },
+        )
+        .await;
+        match result {
+            Ok(outcome) => {
+                let _ = app.emit("llm:done", DoneEvent { request_id: &request_id, outcome });
+            }
+            Err(e) => {
+                let _ = app.emit("llm:error", ErrorEvent { request_id: &request_id, message: e.to_string() });
+            }
+        }
+    });
+
+    Ok(started)
+}
+
+/// Add a request to the active table; its token cancels it.
+fn register(llm: &LlmState, request_id: &str) -> Result<CancellationToken, String> {
+    let token = CancellationToken::new();
+    let mut active = llm.active.lock().map_err(|_| "request table unavailable")?;
+    if active.contains_key(request_id) {
+        return Err(LlmError::Invalid(format!("Request {request_id} is already running")).into());
+    }
+    active.insert(request_id.to_string(), token.clone());
+    Ok(token)
 }
 
 /// Stop a running chat. Returns false if it was not running (already ended).

@@ -2,7 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { TabNode } from "flexlayout-react";
 import { invoke } from "@tauri-apps/api/core";
 import { WysiwygEditor, type WysiwygEditorHandle } from "../notebook/WysiwygEditor";
-import { MarkdownSourceEditor } from "../notebook/MarkdownSourceEditor";
+import { MarkdownSourceEditor, type MarkdownSourceEditorHandle } from "../notebook/MarkdownSourceEditor";
+import { noteEditorFocused, registerNoteEditor } from "../../store/noteEditorStore";
 import { DocumentOutline } from "../notebook/DocumentOutline";
 import { createExcalidrawDiagram } from "../../lib/notebookAssetService";
 
@@ -95,6 +96,19 @@ export function NotebookTab({ node }: Props) {
   const [showOutline, setShowOutline] = useState(false);
 
   const editorHandleRef = useRef<WysiwygEditorHandle | null>(null);
+  const sourceHandleRef = useRef<MarkdownSourceEditorHandle | null>(null);
+  const viewModeRef = useRef(viewMode);
+  viewModeRef.current = viewMode;
+  const tabId = node.getId();
+
+  // "Insert into note" target (L5): whichever editor is showing.
+  useEffect(() => {
+    if (!filePath) return;
+    return registerNoteEditor(tabId, filePath, {
+      insertMarkdown: (md) =>
+        (viewModeRef.current === "source" ? sourceHandleRef.current : editorHandleRef.current)?.insertMarkdown(md) ?? false,
+    });
+  }, [tabId, filePath]);
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const loadFile = useCallback(() => {
@@ -193,7 +207,11 @@ export function NotebookTab({ node }: Props) {
   }
 
   return (
-    <div className="flex h-full w-full flex-col overflow-hidden bg-base relative" data-context-source={filePath}>
+    <div
+      className="flex h-full w-full flex-col overflow-hidden bg-base relative"
+      data-context-source={filePath}
+      onFocusCapture={() => noteEditorFocused(tabId)}
+    >
       {/* Toolbar */}
       <div className="flex shrink-0 items-center gap-1 border-b border-border-color bg-surface px-2 py-1 select-none">
         {/* Mode switcher: Live vs Source */}
@@ -310,6 +328,7 @@ export function NotebookTab({ node }: Props) {
           </div>
         ) : (
           <MarkdownSourceEditor
+            ref={sourceHandleRef}
             content={mdContent}
             onChange={handleEditorChange}
           />

@@ -22,6 +22,7 @@ pub mod ollama;
 pub mod openai;
 pub mod registry;
 pub mod secrets;
+pub mod summarize;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -58,10 +59,15 @@ pub struct ChatMessage {
     pub content: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ChatRequest {
     pub model: String,
     pub messages: Vec<ChatMessage>,
+    /// Cap on generated tokens (Ollama `num_predict`, OpenAI `max_tokens`).
+    pub max_tokens: Option<u32>,
+    /// Thinking on/off where the protocol supports it (Ollama `think`).
+    /// None leaves the model's default.
+    pub think: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]

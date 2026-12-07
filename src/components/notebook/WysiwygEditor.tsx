@@ -11,13 +11,15 @@ import { useEditor, Milkdown, MilkdownProvider } from "@milkdown/react";
 import { ProsemirrorAdapterProvider, useNodeViewFactory, useNodeViewContext } from "@prosemirror-adapter/react";
 import { excalidrawPlugin, excalidrawNode } from "../../lib/milkdownExcalidraw";
 import { ExcalidrawSnippet } from "./ExcalidrawSnippet";
-import { $view, replaceAll, callCommand } from "@milkdown/utils";
+import { $view, replaceAll, callCommand, insert } from "@milkdown/utils";
 import { posToDOMRect } from "@milkdown/prose";
 import { createExcalidrawDiagram } from "../../lib/notebookAssetService";
 
 export interface WysiwygEditorHandle {
   insertDiagram: (name?: string) => Promise<void>;
   reloadContent: (newContent: string) => void;
+  /** Insert Markdown at the cursor (replacing any selection). */
+  insertMarkdown: (markdown: string) => boolean;
 }
 
 interface WysiwygEditorProps {
@@ -81,6 +83,17 @@ function WysiwygEditorInner({ content, onChange, mdFilePath, onHandleReady }: In
         } catch (err) {
           console.error("[WysiwygEditor] Failed to insert diagram:", err);
         }
+      },
+      insertMarkdown: (markdown: string) => {
+        const editor = editorRef.current ?? get();
+        if (!editor) return false;
+        editor.action((ctx) => {
+          insert(markdown)(ctx);
+          const view = ctx.get(editorViewCtx);
+          view.dispatch(view.state.tr.scrollIntoView());
+          view.focus();
+        });
+        return true;
       },
       reloadContent: (newContent: string) => {
         const editor = editorRef.current;
@@ -202,7 +215,7 @@ function WysiwygEditorInner({ content, onChange, mdFilePath, onHandleReady }: In
     [slashMenu]
   );
 
-  const { get } = useEditor((root) => {
+  const { get, loading } = useEditor((root) => {
     const editor = Editor.make()
       .config((ctx) => {
         ctx.set(rootCtx, root);
@@ -251,12 +264,14 @@ function WysiwygEditorInner({ content, onChange, mdFilePath, onHandleReady }: In
     return editor;
   });
 
+  // `get()` is undefined until the editor has loaded; `get` itself does not
+  // change, so also run when loading finishes.
   useEffect(() => {
     const instance = get();
     if (instance) {
       editorRef.current = instance;
     }
-  }, [get]);
+  }, [get, loading]);
 
   // Handle selection updates for Tooltip and Slash Menu
   const handleEditorUpdate = useCallback(() => {
@@ -480,6 +495,7 @@ export const WysiwygEditor = forwardRef<WysiwygEditorHandle, WysiwygEditorProps>
     useImperativeHandle(ref, () => ({
       insertDiagram: (name?: string) => handleRef.current?.insertDiagram(name) ?? Promise.resolve(),
       reloadContent: (newContent: string) => handleRef.current?.reloadContent(newContent),
+      insertMarkdown: (markdown: string) => handleRef.current?.insertMarkdown(markdown) ?? false,
     }));
 
     return (

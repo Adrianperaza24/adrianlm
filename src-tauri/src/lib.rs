@@ -129,6 +129,7 @@ pub fn run() {
             llm::commands::llm_test_connection,
             llm::commands::llm_chat,
             llm::commands::llm_preview_context,
+            llm::commands::llm_summarize_transcript,
             llm::commands::llm_cancel,
             hf_token::hf_token_status,
             hf_token::hf_token_set,

@@ -9,7 +9,7 @@ import { useFileSystemStore } from "./store/fileSystemStore";
 import { useFloatingPanelStore } from "./store/floatingPanelStore";
 import { useActivityViewStore } from "./store/activityViewStore";
 import { useLlmProviderStore } from "./store/llmProviderStore";
-import { newConversationId } from "./store/assistantStore";
+import { openAssistantTab } from "./lib/assistantActions";
 import { trackSelection } from "./store/selectionStore";
 import { registerCommand, executeCommand } from "./commands/commandRegistry";
 import { useCommands } from "./hooks/useCommands";
@@ -103,19 +103,7 @@ function registerCommandHandlers() {
 
   // Assistant tab (L3): new conversation in the active tabset.
   registerCommand("assistant.new", () => {
-    const { model, persistLayout } = useLayoutStore.getState();
-    if (!model) return;
-    const tabset = model.getActiveTabset() ?? model.getFirstTabSet();
-    if (!tabset) return;
-    model.doAction(
-      Actions.addNode(
-        { type: "tab", name: "Assistant", component: "assistant", config: { conversationId: newConversationId() } },
-        tabset.getId(),
-        DockLocation.CENTER,
-        -1,
-      ),
-    );
-    persistLayout();
+    openAssistantTab();
   });
 
   // AI provider settings (L2).

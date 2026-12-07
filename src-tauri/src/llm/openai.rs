@@ -22,11 +22,15 @@ impl OpenAiCompatible {
     }
 
     pub fn chat_body(&self, req: &ChatRequest) -> Value {
-        json!({
+        let mut body = json!({
             "model": req.model,
             "messages": req.messages,
             "stream": true,
-        })
+        });
+        if let Some(n) = req.max_tokens {
+            body["max_tokens"] = json!(n);
+        }
+        body
     }
 
     fn auth(&self, rb: RequestBuilder) -> RequestBuilder {
