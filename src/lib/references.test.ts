@@ -1,5 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
 import { callsTo, mockCommands } from "../test/tauri";
+import headingSlugs from "./__fixtures__/heading_slugs.json";
 
 const routed: string[] = [];
 vi.mock("./tabRouter", () => ({
@@ -35,6 +40,27 @@ describe("slugify", () => {
     expect(slugify("  Introducción  a la Física ")).toBe("introducción-a-la-física");
     expect(slugify("a -- b")).toBe("a-b");
     expect(slugify("???")).toBe("");
+  });
+});
+
+/** A heading's text as the browser would show it (`textContent`), rendered through remark like the notebook. */
+function renderedHeadingText(markdown: string): string {
+  const html = renderToStaticMarkup(createElement(ReactMarkdown, { remarkPlugins: [remarkGfm] }, `## ${markdown}`));
+  const inner = /^<h2>([\s\S]*)<\/h2>$/.exec(html)?.[1] ?? "";
+  return inner
+    .replace(/<[^>]*>/g, "")
+    .replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCodePoint(parseInt(h, 16)))
+    .replace(/&#(\d+);/g, (_, d) => String.fromCodePoint(Number(d)))
+    .replace(/&quot;/g, '"')
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&amp;/g, "&");
+}
+
+describe("heading slug fixture (shared with the Rust chunker, R2)", () => {
+  it.each(headingSlugs.cases)("$markdown → $slug", ({ markdown, text, slug }) => {
+    expect(renderedHeadingText(markdown)).toBe(text);
+    expect(slugify(text)).toBe(slug);
   });
 });
 
