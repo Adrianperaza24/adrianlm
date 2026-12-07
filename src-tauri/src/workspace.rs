@@ -283,6 +283,21 @@ impl WorkspaceState {
     }
 }
 
+/// Sensitive-file deny-list (roadmap §4): entries never offered to search
+/// (M2), LLM context attach (L4), model-cited links (L8) or `@`-mentions (L9).
+///
+/// Matched on a single path component, case-insensitively:
+/// files `.env*`, `*.pem`, `*.key`, `id_*`; folders `.ssh/`, `.git/`,
+/// `.adrianlm/`. A denied folder hides everything below it.
+pub fn is_denied_name(name: &str, is_dir: bool) -> bool {
+    let n = name.to_lowercase();
+    if is_dir {
+        matches!(n.as_str(), ".ssh" | ".git" | ".adrianlm")
+    } else {
+        n.starts_with(".env") || n.ends_with(".pem") || n.ends_with(".key") || n.starts_with("id_")
+    }
+}
+
 /// Rejects relative paths, and `..` components unless the mode resolves them
 /// by full canonicalization.
 fn check_raw(path: &Path, allow_parent_dir: bool) -> Result<(), PathError> {
@@ -457,6 +472,30 @@ mod tests {
         let f = fixture(false);
         assert!(matches!(f.ws.set_root(&f.root.join("note.md")), Err(PathError::NotADirectory(_))));
         assert!(matches!(f.ws.set_root(Path::new("root")), Err(PathError::NotAbsolute(_))));
+    }
+
+    #[test]
+    fn deny_list_table() {
+        let denied_files = [
+            ".env", ".env.local", ".ENV.production", "cert.pem", "CERT.PEM", "server.key",
+            "id_rsa", "id_ed25519.pub", "ID_RSA",
+        ];
+        for n in denied_files {
+            assert!(is_denied_name(n, false), "{n}");
+        }
+        let allowed_files = [
+            "notes.md", "env.md", "my.env.md", "keys.md", "key", "pem", "lecture.mp4",
+            "video_id_1.mp4", ".gitignore", "Café.md",
+        ];
+        for n in allowed_files {
+            assert!(!is_denied_name(n, false), "{n}");
+        }
+        for n in [".ssh", ".git", ".adrianlm", ".GIT"] {
+            assert!(is_denied_name(n, true), "{n}");
+        }
+        for n in ["git", "ssh", "adrianlm", "node_modules", ".github", "src"] {
+            assert!(!is_denied_name(n, true), "{n}");
+        }
     }
 
     #[test]

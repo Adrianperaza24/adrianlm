@@ -1,6 +1,7 @@
 use tauri::Manager;
 
 mod commands;
+mod file_index;
 mod media_server;
 mod playback;
 mod workspace;
@@ -69,6 +70,7 @@ pub fn run() {
             commands::pick_directory,
             commands::restore_workspace,
             commands::read_dir,
+            commands::list_workspace_files,
             commands::get_timeline,
             commands::get_file_mtime,
             commands::transcribe_file,

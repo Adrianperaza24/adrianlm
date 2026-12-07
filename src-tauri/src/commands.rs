@@ -135,6 +135,15 @@ pub struct TimelineEntry {
     pub modified_secs: i64,
 }
 
+/// Every file and folder in the workspace for filename search (M2), minus the
+/// §4 deny-list, `node_modules/`, dot-folders and symlinks. Capped at 50k
+/// entries; `truncated` is set when the cap was hit.
+#[tauri::command]
+pub fn list_workspace_files(ws: Ws<'_>) -> Result<crate::file_index::FileList, String> {
+    let root = ws.require_root()?;
+    Ok(crate::file_index::list_files(&root, crate::file_index::MAX_ENTRIES))
+}
+
 #[tauri::command]
 pub fn get_timeline(ws: Ws<'_>) -> Result<Vec<TimelineEntry>, String> {
     let root = ws.require_root()?;
