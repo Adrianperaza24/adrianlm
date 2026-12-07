@@ -15,7 +15,9 @@ use tauri::Emitter;
 use tokio_util::sync::CancellationToken;
 
 use super::config::ProviderConfig;
+use super::context::{self, ContextRef, ContextReport};
 use super::registry::{KeyUpdate, ProviderInput, SaveResult};
+use crate::workspace::WorkspaceState;
 use super::{list_models, stream_chat, ChatMessage, ChatRequest, LlmError, LlmState};
 use crate::commands::TranscriptionJobs;
 
@@ -37,6 +39,8 @@ pub struct ChatStarted {
     pub model: String,
     /// Non-blocking warning, e.g. a local model while transcription runs.
     pub warning: Option<String>,
+    /// What was attached, and what had to be cut (L4). None without attachments.
+    pub context: Option<ContextReport>,
 }
 
 #[derive(Clone, Serialize)]
@@ -105,21 +109,67 @@ pub async fn llm_test_connection(llm: Llm<'_>, provider_id: String) -> Result<Co
     })
 }
 
+/// Load and budget attachments off the main thread.
+async fn build_context(
+    ws: &WorkspaceState,
+    cfg: &ProviderConfig,
+    refs: Vec<ContextRef>,
+    messages: Vec<ChatMessage>,
+) -> Result<(Option<String>, ContextReport), String> {
+    context::validate_refs(&refs)?;
+    let ws = ws.clone();
+    let window = cfg.num_ctx.map(|n| n as usize).unwrap_or(context::DEFAULT_CONTEXT_WINDOW);
+    tauri::async_runtime::spawn_blocking(move || context::build(&ws, &refs, &messages, window))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Budget report for attachments without sending anything: the assistant
+/// shows it on the chips before the user sends.
 #[tauri::command]
+pub async fn llm_preview_context(
+    llm: Llm<'_>,
+    ws: tauri::State<'_, WorkspaceState>,
+    provider_id: String,
+    context_refs: Vec<ContextRef>,
+    messages: Vec<ChatMessage>,
+) -> Result<ContextReport, String> {
+    let cfg = llm.registry.get(&provider_id)?;
+    Ok(build_context(&ws, &cfg, context_refs, messages).await?.1)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn llm_chat(
     app: tauri::AppHandle,
     llm: Llm<'_>,
+    ws: tauri::State<'_, WorkspaceState>,
     jobs: tauri::State<'_, TranscriptionJobs>,
     request_id: String,
     provider_id: String,
     model: Option<String>,
     messages: Vec<ChatMessage>,
+    context_refs: Option<Vec<ContextRef>>,
 ) -> Result<ChatStarted, String> {
     validate_request_id(&request_id)?;
     if messages.is_empty() {
         return Err(LlmError::Invalid("No messages".into()).into());
     }
     let (cfg, provider) = llm.provider(&provider_id).await?;
+
+    // Attachments become one system message in front of the conversation.
+    let (messages, context) = match context_refs.filter(|r| !r.is_empty()) {
+        Some(refs) => {
+            let (system, report) = build_context(&ws, &cfg, refs, messages.clone()).await?;
+            let mut all = Vec::with_capacity(messages.len() + 1);
+            if let Some(content) = system {
+                all.push(ChatMessage { role: super::Role::System, content });
+            }
+            all.extend(messages);
+            (all, Some(report))
+        }
+        None => (messages, None),
+    };
     let model = model
         .filter(|m| !m.trim().is_empty())
         .or_else(|| cfg.default_model.clone())
@@ -160,7 +210,7 @@ pub async fn llm_chat(
         }
     });
 
-    Ok(ChatStarted { model, warning })
+    Ok(ChatStarted { model, warning, context })
 }
 
 /// Stop a running chat. Returns false if it was not running (already ended).

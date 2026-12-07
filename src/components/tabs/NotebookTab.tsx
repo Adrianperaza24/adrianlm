@@ -193,7 +193,7 @@ export function NotebookTab({ node }: Props) {
   }
 
   return (
-    <div className="flex h-full w-full flex-col overflow-hidden bg-base relative">
+    <div className="flex h-full w-full flex-col overflow-hidden bg-base relative" data-context-source={filePath}>
       {/* Toolbar */}
       <div className="flex shrink-0 items-center gap-1 border-b border-border-color bg-surface px-2 py-1 select-none">
         {/* Mode switcher: Live vs Source */}

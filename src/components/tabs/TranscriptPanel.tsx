@@ -150,6 +150,7 @@ export function TranscriptPanel({ filePath, style }: Props) {
     <div
       className="flex flex-col bg-surface border-t border-border-color overflow-hidden"
       style={style}
+      data-context-source={filePath}
     >
       {/* Header */}
       <div className="flex items-center gap-2 px-3 h-7 shrink-0 border-b border-border-color">

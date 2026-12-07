@@ -5,6 +5,7 @@ import { conversationKey, useAssistantStore, type ChatMsg } from "../../store/as
 import { useLlmProviderStore } from "../../store/llmProviderStore";
 import { listModels } from "../../lib/llm";
 import { executeCommand } from "../../commands/commandRegistry";
+import { AssistantContextBar } from "./AssistantContextBar";
 
 /**
  * Assistant tab (roadmap L3). All state lives in `assistantStore`, keyed by
@@ -198,9 +199,12 @@ export function AssistantTab({ node }: { node: TabNode }) {
         )}
       </div>
 
-      {/* Composer */}
+      {/* Attachments + composer */}
+      <div className="border-t border-subtle">
+        <AssistantContextBar convKey={key} conv={conv} />
+      </div>
       <form
-        className="border-t border-subtle p-2"
+        className="p-2"
         onSubmit={(e) => {
           e.preventDefault();
           submit();

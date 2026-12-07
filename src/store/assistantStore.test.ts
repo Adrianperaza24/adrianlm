@@ -16,7 +16,7 @@ function emit(name: string, payload: unknown) {
   listeners.get(name)?.forEach((h) => h({ payload }));
 }
 
-const { useAssistantStore, conversationKey, historyFor } = await import("./assistantStore");
+const { useAssistantStore, conversationKey, historyFor, sameRef, refLabel } = await import("./assistantStore");
 const { useLlmProviderStore } = await import("./llmProviderStore");
 
 const tick = (ms = 60) => new Promise((r) => setTimeout(r, ms));
@@ -132,5 +132,41 @@ describe("assistant store", () => {
     s.ensure("k");
     s.dispose("k");
     expect(conv("k")).toBeUndefined();
+  });
+});
+
+describe("attachments (L4)", () => {
+  it("dedupes, detaches, and sends refs with every turn", async () => {
+    mockCommands({
+      llm_chat: () => ({
+        model: "m",
+        warning: null,
+        context: { items: [], contextWindow: 16384, historyTokens: 1, availableTokens: 15000, usedTokens: 10, overBudget: false },
+      }),
+    });
+    const s = useAssistantStore.getState();
+    s.ensure("k");
+    const note = { kind: "file" as const, path: "/w/week1.md" };
+    const tr = { kind: "transcript" as const, mediaPath: "/w/lecture.mp4" };
+    s.attach("k", note);
+    s.attach("k", { ...note });
+    s.attach("k", tr);
+    s.attach("k", { kind: "selection", path: "/w/week1.md", text: "loss" });
+    expect(conv("k").attachments).toHaveLength(3);
+    s.detach("k", 2);
+    expect(conv("k").attachments).toEqual([note, tr]);
+
+    s.send("k", "Summarise");
+    await tick(0);
+    expect(callsTo("llm_chat")[0].contextRefs).toEqual([note, tr]);
+    expect(conv("k").lastContext?.usedTokens).toBe(10);
+  });
+
+  it("labels and identity", () => {
+    expect(refLabel({ kind: "file", path: "/w/a/week1.md" })).toBe("week1.md");
+    expect(refLabel({ kind: "transcript", mediaPath: "/w/l.mp4" })).toBe("l.mp4 · transcript");
+    expect(refLabel({ kind: "selection", path: "/w/n.md", text: " abc " })).toBe("Selection · 3 chars · n.md");
+    expect(sameRef({ kind: "transcript", mediaPath: "/a", startSec: 1 }, { kind: "transcript", mediaPath: "/a" })).toBe(false);
+    expect(sameRef({ kind: "file", path: "/a" }, { kind: "transcript", mediaPath: "/a" })).toBe(false);
   });
 });

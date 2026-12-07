@@ -91,9 +91,37 @@ export interface ChatOutcome {
   cancelled: boolean;
 }
 
+/** A reference the assistant attaches (L4). Rust reads and budgets the files. */
+export type ContextRef =
+  | { kind: "file"; path: string }
+  | { kind: "transcript"; mediaPath: string; startSec?: number | null; endSec?: number | null }
+  | { kind: "selection"; path: string | null; text: string };
+
+export interface ContextItemReport {
+  label: string;
+  tokens: number;
+  usedTokens: number;
+  truncated: boolean;
+  error: string | null;
+}
+
+export interface ContextReport {
+  items: ContextItemReport[];
+  contextWindow: number;
+  historyTokens: number;
+  availableTokens: number;
+  usedTokens: number;
+  overBudget: boolean;
+}
+
 export interface ChatStarted {
   model: string;
   warning: string | null;
+  context: ContextReport | null;
+}
+
+export function previewContext(providerId: string, contextRefs: ContextRef[], messages: ChatMessage[]): Promise<ContextReport> {
+  return invoke<ContextReport>("llm_preview_context", { providerId, contextRefs, messages });
 }
 
 export interface ConnectionInfo {
@@ -133,6 +161,8 @@ export interface StreamChatOptions {
   /** Omit to use the provider's default model. */
   model?: string;
   messages: ChatMessage[];
+  /** Attachments; Rust turns them into a system message. */
+  contextRefs?: ContextRef[];
   onDelta: (delta: string, channel: Channel) => void;
 }
 
@@ -192,6 +222,7 @@ export function streamChat(opts: StreamChatOptions): ChatHandle {
         providerId: opts.providerId,
         model: opts.model ?? null,
         messages: opts.messages,
+        contextRefs: opts.contextRefs?.length ? opts.contextRefs : null,
       });
     } catch (err) {
       cleanup();

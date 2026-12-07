@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import type { TabNode } from "flexlayout-react";
-import { streamChat, type Channel, type ChatMessage, type Usage } from "../lib/llm";
+import { streamChat, type Channel, type ChatMessage, type ContextRef, type ContextReport, type Usage } from "../lib/llm";
 import { useLlmProviderStore } from "./llmProviderStore";
 
 /**
@@ -32,6 +32,35 @@ export interface Conversation {
   requestId: string | null;
   /** Non-blocking warning from the last request (e.g. transcription running). */
   warning: string | null;
+  /** Attached context (L4). Stays attached for every turn until removed;
+   *  Rust re-reads the files on each send. */
+  attachments: ContextRef[];
+  /** What the last send actually included. */
+  lastContext: ContextReport | null;
+}
+
+/** Same source (selections: same text from the same file). */
+export function sameRef(a: ContextRef, b: ContextRef): boolean {
+  if (a.kind !== b.kind) return false;
+  if (a.kind === "file" && b.kind === "file") return a.path === b.path;
+  if (a.kind === "transcript" && b.kind === "transcript")
+    return a.mediaPath === b.mediaPath && (a.startSec ?? null) === (b.startSec ?? null) && (a.endSec ?? null) === (b.endSec ?? null);
+  if (a.kind === "selection" && b.kind === "selection") return a.path === b.path && a.text === b.text;
+  return false;
+}
+
+const baseName = (p: string) => p.split("/").pop() ?? p;
+
+/** Chip text before Rust has reported on the attachment. */
+export function refLabel(r: ContextRef): string {
+  switch (r.kind) {
+    case "file":
+      return baseName(r.path);
+    case "transcript":
+      return `${baseName(r.mediaPath)} · transcript`;
+    case "selection":
+      return `Selection · ${r.text.trim().length} chars${r.path ? ` · ${baseName(r.path)}` : ""}`;
+  }
 }
 
 /** Tab → conversation key: the tab's `conversationId` config, else its node id. */
@@ -70,6 +99,8 @@ function emptyConversation(): Conversation {
     messages: [],
     requestId: null,
     warning: null,
+    attachments: [],
+    lastContext: null,
   };
 }
 
@@ -79,6 +110,8 @@ interface AssistantStore {
   ensure: (key: string) => void;
   setProvider: (key: string, providerId: string) => void;
   setModel: (key: string, model: string) => void;
+  attach: (key: string, ref: ContextRef) => void;
+  detach: (key: string, index: number) => void;
   send: (key: string, text: string) => void;
   stop: (key: string) => void;
   clear: (key: string) => void;
@@ -132,6 +165,11 @@ export const useAssistantStore = create<AssistantStore>((set, get) => {
 
     setModel: (key, model) => patch(key, () => ({ model: model.trim() || null })),
 
+    attach: (key, ref) =>
+      patch(key, (c) => (c.attachments.some((a) => sameRef(a, ref)) ? {} : { attachments: [...c.attachments, ref] })),
+
+    detach: (key, index) => patch(key, (c) => ({ attachments: c.attachments.filter((_, i) => i !== index) })),
+
     send: (key, text) => {
       const c = get().conversations[key];
       const body = text.trim();
@@ -152,6 +190,7 @@ export const useAssistantStore = create<AssistantStore>((set, get) => {
         providerId: c.providerId,
         model: c.model ?? undefined,
         messages: historyFor(messages),
+        contextRefs: c.attachments,
         onDelta: (delta, channel) => queue(key, reply.id, delta, channel),
       });
       cancels.set(key, h.cancel);
@@ -160,7 +199,7 @@ export const useAssistantStore = create<AssistantStore>((set, get) => {
       h.started
         .then((s) => {
           patchMsg(key, reply.id, () => ({ model: s.model }));
-          if (s.warning) patch(key, () => ({ warning: s.warning }));
+          patch(key, () => ({ lastContext: s.context, ...(s.warning ? { warning: s.warning } : {}) }));
         })
         .catch(() => {}); // reported through `done`
 
@@ -188,7 +227,7 @@ export const useAssistantStore = create<AssistantStore>((set, get) => {
 
     clear: (key) => {
       get().stop(key);
-      patch(key, () => ({ messages: [], warning: null }));
+      patch(key, () => ({ messages: [], warning: null, lastContext: null }));
     },
 
     dispose: (key) => {

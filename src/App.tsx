@@ -10,6 +10,7 @@ import { useFloatingPanelStore } from "./store/floatingPanelStore";
 import { useActivityViewStore } from "./store/activityViewStore";
 import { useLlmProviderStore } from "./store/llmProviderStore";
 import { newConversationId } from "./store/assistantStore";
+import { trackSelection } from "./store/selectionStore";
 import { registerCommand, executeCommand } from "./commands/commandRegistry";
 import { useCommands } from "./hooks/useCommands";
 import { LayoutEngine } from "./components/layout/LayoutEngine";
@@ -133,6 +134,9 @@ export default function App() {
   const floatingPanels = useFloatingPanelStore((s) => s.floatingPanels);
 
   useCommands();
+
+  // Last selection in a note or transcript, for the assistant's "attach selection" (L4).
+  useEffect(() => trackSelection(), []);
 
   useEffect(() => {
     registerCommandHandlers();
