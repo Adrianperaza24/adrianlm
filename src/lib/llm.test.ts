@@ -16,7 +16,8 @@ function emit(name: string, payload: unknown) {
   listeners.get(name)?.forEach((h) => h({ payload }));
 }
 
-const { streamChat, listModels, testConnection } = await import("./llm");
+const { streamChat, listModels, testConnection, saveProvider, deleteProvider, wouldClearKey, urlOrigin } = await import("./llm");
+const { useLlmProviderStore } = await import("../store/llmProviderStore");
 
 beforeEach(() => listeners.clear());
 
@@ -67,5 +68,62 @@ describe("llm commands", () => {
     const h2 = streamChat({ providerId: "p", messages: [], onDelta: () => {} });
     await expect(h2.done).rejects.toThrow("Unknown provider");
     expect([...listeners.values()].every((s) => s.size === 0)).toBe(true);
+  });
+});
+
+const savedOpenAi = {
+  id: "p-1",
+  kind: "openai_compatible" as const,
+  label: "OpenAI",
+  baseUrl: "https://api.openai.com/v1",
+  defaultModel: null,
+  numCtx: null,
+  hasApiKey: true,
+};
+
+describe("provider settings (L2)", () => {
+  it("save and delete pass the argument names Rust expects", async () => {
+    mockCommands({
+      llm_save_provider: () => ({ provider: savedOpenAi, keyCleared: false }),
+      llm_delete_provider: () => null,
+    });
+    const input = { id: null, kind: "openai_compatible" as const, label: "OpenAI", baseUrl: "https://api.openai.com/v1", defaultModel: null, numCtx: null };
+    await saveProvider(input, { action: "set", value: "sk" });
+    await deleteProvider("p-1");
+    expect(callsTo("llm_save_provider")).toEqual([{ input, apiKey: { action: "set", value: "sk" } }]);
+    expect(callsTo("llm_delete_provider")).toEqual([{ providerId: "p-1" }]);
+  });
+
+  it("warns before an origin change would drop the stored key", () => {
+    const keep = { action: "keep" } as const;
+    expect(wouldClearKey(savedOpenAi, "https://api.openai.com/v2", keep)).toBe(false);
+    expect(wouldClearKey(savedOpenAi, "https://evil.example/v1", keep)).toBe(true);
+    expect(wouldClearKey(savedOpenAi, "https://api.openai.com:8443/v1", keep)).toBe(true);
+    expect(wouldClearKey(savedOpenAi, "https://evil.example/v1", { action: "set", value: "k" })).toBe(false);
+    expect(wouldClearKey({ ...savedOpenAi, hasApiKey: false }, "https://evil.example/v1", keep)).toBe(false);
+    expect(wouldClearKey(null, "https://x", keep)).toBe(false);
+    expect(urlOrigin("not a url")).toBeNull();
+  });
+
+  it("store takes Rust's list after save and after a failed delete", async () => {
+    let list = [savedOpenAi];
+    mockCommands({
+      llm_list_providers: () => list,
+      llm_save_provider: () => {
+        list = [...list, { ...savedOpenAi, id: "p-2", label: "Groq" }];
+        return { provider: list[1], keyCleared: false };
+      },
+      llm_delete_provider: () => {
+        list = list.filter((p) => p.id !== "p-1");
+        throw new Error("Provider removed, but its API key could not be deleted from the keychain");
+      },
+    });
+    const store = useLlmProviderStore.getState();
+    await store.load();
+    expect(useLlmProviderStore.getState().providers).toHaveLength(1);
+    await store.save({ id: null, kind: "openai_compatible", label: "Groq", baseUrl: "https://api.groq.com/openai/v1", defaultModel: null, numCtx: null }, { action: "keep" });
+    expect(useLlmProviderStore.getState().providers.map((p) => p.id)).toEqual(["p-1", "p-2"]);
+    await expect(store.remove("p-1")).rejects.toThrow("keychain");
+    expect(useLlmProviderStore.getState().providers.map((p) => p.id)).toEqual(["p-2"]);
   });
 });

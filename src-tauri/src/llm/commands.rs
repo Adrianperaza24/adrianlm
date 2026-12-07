@@ -15,7 +15,8 @@ use tauri::Emitter;
 use tokio_util::sync::CancellationToken;
 
 use super::config::ProviderConfig;
-use super::{list_models, provider_for, stream_chat, ChatMessage, ChatRequest, LlmError, LlmState};
+use super::registry::{KeyUpdate, ProviderInput, SaveResult};
+use super::{list_models, stream_chat, ChatMessage, ChatRequest, LlmError, LlmState};
 use crate::commands::TranscriptionJobs;
 
 type Llm<'a> = tauri::State<'a, LlmState>;
@@ -60,28 +61,41 @@ struct ErrorEvent<'a> {
     message: String,
 }
 
-/// Provider configs (no secrets; keys are L2 and never leave Rust).
+/// Provider configs. No secrets: only `hasApiKey`; keys never leave Rust.
 #[tauri::command]
-pub fn llm_list_providers(llm: Llm<'_>) -> Result<Vec<ProviderConfig>, String> {
-    Ok(llm
-        .providers
-        .read()
-        .map_err(|_| "provider list unavailable".to_string())?
-        .clone())
+pub fn llm_list_providers(llm: Llm<'_>) -> Vec<ProviderConfig> {
+    llm.registry.list()
+}
+
+/// Create (`input.id` null) or update a provider and set, keep or clear its
+/// key. Changing the base URL's origin with `keep` deletes the stored key.
+#[tauri::command]
+pub async fn llm_save_provider(llm: Llm<'_>, input: ProviderInput, api_key: KeyUpdate) -> Result<SaveResult, String> {
+    let reg = llm.registry.clone();
+    tauri::async_runtime::spawn_blocking(move || reg.save(input, api_key))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Remove a provider and its keychain entry.
+#[tauri::command]
+pub async fn llm_delete_provider(llm: Llm<'_>, provider_id: String) -> Result<(), String> {
+    let reg = llm.registry.clone();
+    tauri::async_runtime::spawn_blocking(move || reg.delete(&provider_id))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 pub async fn llm_list_models(llm: Llm<'_>, provider_id: String) -> Result<Vec<String>, String> {
-    let cfg = llm.provider_config(&provider_id)?;
-    let provider = provider_for(&cfg, None);
+    let (_, provider) = llm.provider(&provider_id).await?;
     Ok(list_models(&llm.client, provider.as_ref()).await?)
 }
 
 /// Reachability check: lists models and reports the round-trip time.
 #[tauri::command]
 pub async fn llm_test_connection(llm: Llm<'_>, provider_id: String) -> Result<ConnectionInfo, String> {
-    let cfg = llm.provider_config(&provider_id)?;
-    let provider = provider_for(&cfg, None);
+    let (_, provider) = llm.provider(&provider_id).await?;
     let start = Instant::now();
     let models = list_models(&llm.client, provider.as_ref()).await?;
     Ok(ConnectionInfo {
@@ -104,7 +118,7 @@ pub async fn llm_chat(
     if messages.is_empty() {
         return Err(LlmError::Invalid("No messages".into()).into());
     }
-    let cfg = llm.provider_config(&provider_id)?;
+    let (cfg, provider) = llm.provider(&provider_id).await?;
     let model = model
         .filter(|m| !m.trim().is_empty())
         .or_else(|| cfg.default_model.clone())
@@ -124,7 +138,6 @@ pub async fn llm_chat(
         active.insert(request_id.clone(), token.clone());
     }
 
-    let provider = provider_for(&cfg, None);
     let client = llm.client.clone();
     let active = llm.active.clone();
     let req = ChatRequest { model: model.clone(), messages };

@@ -25,6 +25,8 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls", "h
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 tokio = { version = "1", features = ["macros", "time"] }
 tokio-util = "0.7"
+# L2: provider API keys in the OS keychain (macOS Keychain, Windows Credential Manager, Secret Service).
+keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
 
 [dev-dependencies]
 tempfile = "3"

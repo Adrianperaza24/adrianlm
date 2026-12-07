@@ -8,6 +8,7 @@ import { useSettingsStore } from "./store/settingsStore";
 import { useFileSystemStore } from "./store/fileSystemStore";
 import { useFloatingPanelStore } from "./store/floatingPanelStore";
 import { useActivityViewStore } from "./store/activityViewStore";
+import { useLlmProviderStore } from "./store/llmProviderStore";
 import { registerCommand, executeCommand } from "./commands/commandRegistry";
 import { useCommands } from "./hooks/useCommands";
 import { LayoutEngine } from "./components/layout/LayoutEngine";
@@ -16,6 +17,7 @@ import { FloatingPanel } from "./components/layout/FloatingPanel";
 import { Titlebar } from "./components/chrome/Titlebar";
 import { StatusBar } from "./components/chrome/StatusBar";
 import { ActivityBar } from "./components/chrome/ActivityBar";
+import { LlmProvidersDialog } from "./components/settings/LlmProvidersDialog";
 
 async function setupNativeMenu() {
   try {
@@ -26,6 +28,8 @@ async function setupNativeMenu() {
           items: [
             await MenuItem.new({ text: "New Tab", accelerator: "CmdOrCtrl+N", action: () => executeCommand("layout.newTab") }),
             await MenuItem.new({ text: "Close Tab", accelerator: "CmdOrCtrl+W", action: () => executeCommand("layout.closeActiveTab") }),
+            await PredefinedMenuItem.new({ item: "Separator" }),
+            await MenuItem.new({ text: "AI Providers…", action: () => executeCommand("settings.aiProviders") }),
             await PredefinedMenuItem.new({ item: "Separator" }),
             await PredefinedMenuItem.new({ item: "Quit" }),
           ],
@@ -94,6 +98,11 @@ function registerCommandHandlers() {
     useLayoutStore.getState().resetLayout();
   });
 
+  // AI provider settings (L2).
+  registerCommand("settings.aiProviders", () => {
+    useLlmProviderStore.getState().openDialog();
+  });
+
   registerCommand("app.quit", () => {
     getCurrentWindow().close();
   });
@@ -154,6 +163,7 @@ export default function App() {
         {floatingPanels.map((panel) => (
           <FloatingPanel key={panel.id} {...panel} />
         ))}
+        <LlmProvidersDialog />
       </div>
       <StatusBar />
     </div>

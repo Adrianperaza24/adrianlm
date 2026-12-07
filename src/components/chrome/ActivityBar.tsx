@@ -1,6 +1,7 @@
 import { useSettingsStore } from "../../store/settingsStore";
 import { useLayoutStore } from "../../store/layoutStore";
 import { useActivityViewStore, type ActivityView } from "../../store/activityViewStore";
+import { executeCommand } from "../../commands/commandRegistry";
 
 export function ActivityBar() {
   const { settings, updateSettings } = useSettingsStore();
@@ -61,8 +62,21 @@ export function ActivityBar() {
         </button>
       </div>
 
-      {/* Sidebar position toggle */}
+      {/* AI providers + sidebar position toggle */}
       <div className="flex flex-col items-center gap-1 pb-1">
+        <button
+          onClick={() => executeCommand("settings.aiProviders")}
+          title="AI Providers"
+          className={btnClass(false)}
+        >
+          <svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" strokeWidth="1.3">
+            <circle cx="9" cy="9" r="2.5" />
+            <path
+              d="M9 1.8v2M9 14.2v2M1.8 9h2M14.2 9h2M3.9 3.9l1.4 1.4M12.7 12.7l1.4 1.4M3.9 14.1l1.4-1.4M12.7 5.3l1.4-1.4"
+              strokeLinecap="round"
+            />
+          </svg>
+        </button>
         <button
           onClick={() => moveActivityBarTo(position === "left" ? "right" : "left")}
           title={`Move activity bar to ${position === "left" ? "right" : "left"}`}
