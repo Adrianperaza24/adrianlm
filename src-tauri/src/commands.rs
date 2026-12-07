@@ -138,10 +138,17 @@ pub struct TimelineEntry {
 /// Every file and folder in the workspace for filename search (M2), minus the
 /// §4 deny-list, `node_modules/`, dot-folders and symlinks. Capped at 50k
 /// entries; `truncated` is set when the cap was hit.
+///
+/// Async, with the walk on a blocking worker: a large workspace must not
+/// stall the main thread (sync commands run there).
 #[tauri::command]
-pub fn list_workspace_files(ws: Ws<'_>) -> Result<crate::file_index::FileList, String> {
+pub async fn list_workspace_files(ws: Ws<'_>) -> Result<crate::file_index::FileList, String> {
     let root = ws.require_root()?;
-    Ok(crate::file_index::list_files(&root, crate::file_index::MAX_ENTRIES))
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::file_index::list_files(&root, crate::file_index::MAX_ENTRIES)
+    })
+    .await
+    .map_err(|e| format!("File listing failed: {}", e))
 }
 
 #[tauri::command]
