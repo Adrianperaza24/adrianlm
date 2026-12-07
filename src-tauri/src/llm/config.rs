@@ -34,7 +34,8 @@ pub struct ProviderConfig {
     pub base_url: String,
     #[serde(default)]
     pub default_model: Option<String>,
-    /// Ollama native only: context window sent as `options.num_ctx`.
+    /// Context window in tokens. Used for the context budget (L4) with every
+    /// provider; sent to the server as `options.num_ctx` only for Ollama.
     #[serde(default)]
     pub num_ctx: Option<u32>,
     /// A key for this provider is in the keychain.

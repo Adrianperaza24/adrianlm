@@ -114,7 +114,7 @@ impl Registry {
             label: input.label.trim().to_string(),
             base_url: input.base_url.trim().trim_end_matches('/').to_string(),
             default_model: input.default_model.map(|m| m.trim().to_string()).filter(|m| !m.is_empty()),
-            num_ctx: if input.kind == ProviderKind::OllamaNative { input.num_ctx } else { None },
+            num_ctx: input.num_ctx,
             has_api_key: existing.as_ref().is_some_and(|e| e.has_api_key),
         };
         config::validate(&cfg)?;

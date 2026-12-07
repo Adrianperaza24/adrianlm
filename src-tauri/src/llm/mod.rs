@@ -16,6 +16,7 @@
 
 pub mod commands;
 pub mod config;
+pub mod context;
 mod lines;
 pub mod ollama;
 pub mod openai;

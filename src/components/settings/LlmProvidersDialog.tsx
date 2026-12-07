@@ -49,7 +49,7 @@ function sameInput(a: ProviderInput, b: ProviderInput): boolean {
     a.label.trim() === b.label.trim() &&
     a.baseUrl.trim().replace(/\/+$/, "") === b.baseUrl.trim().replace(/\/+$/, "") &&
     (a.defaultModel?.trim() || null) === (b.defaultModel?.trim() || null) &&
-    (a.kind !== "ollama_native" || a.numCtx === b.numCtx)
+    a.numCtx === b.numCtx
   );
 }
 
@@ -187,7 +187,7 @@ export function LlmProvidersDialog() {
     setStatus(null);
     try {
       const res = await save(
-        { ...draft, numCtx: draft.kind === "ollama_native" ? draft.numCtx : null },
+        draft,
         keyUpdate,
       );
       select(res.provider);
@@ -385,7 +385,7 @@ export function LlmProvidersDialog() {
                       value={draft.kind}
                       onChange={(e) => {
                         const kind = e.target.value as ProviderKind;
-                        update({ kind, numCtx: kind === "ollama_native" ? draft.numCtx ?? DEFAULT_NUM_CTX : null });
+                        update({ kind, numCtx: draft.numCtx ?? (kind === "ollama_native" ? DEFAULT_NUM_CTX : null) });
                       }}
                     >
                       {(Object.keys(KIND_LABELS) as ProviderKind[]).map((k) => (
@@ -437,8 +437,15 @@ export function LlmProvidersDialog() {
                       </button>
                     </div>
                   </Field>
-                  {draft.kind === "ollama_native" && (
-                    <Field label="Context window (tokens)" hint="Sent as num_ctx with every request. 16384 is the tested baseline.">
+                  {(
+                    <Field
+                      label="Context window (tokens)"
+                      hint={
+                        draft.kind === "ollama_native"
+                          ? "Sent as num_ctx with every request, and used to fit attachments. 16384 is the tested baseline."
+                          : "Used to fit attachments; set it to the model's context length. Empty = 16384."
+                      }
+                    >
                       <input
                         type="number"
                         min={512}

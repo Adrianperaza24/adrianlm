@@ -507,7 +507,7 @@ fn save_new_provider_stores_key_in_keychain_not_file() {
     assert_eq!(p.label, "OpenAI");
     assert_eq!(p.base_url, "https://api.openai.com/v1");
     assert_eq!(p.default_model, None);
-    assert_eq!(p.num_ctx, None, "num_ctx is Ollama-only");
+    assert_eq!(p.num_ctx, Some(8192), "context window kept for every kind (budget)");
     assert!(p.has_api_key && !res.key_cleared);
     assert_eq!(store.get(&p.id).unwrap().as_deref(), Some("sk-secret-123"));
 
@@ -661,4 +661,26 @@ fn req_with(model: &str, prompt: &str) -> ChatRequest {
         model: model.into(),
         messages: vec![ChatMessage { role: Role::User, content: prompt.into() }],
     }
+}
+
+/// Attached note reaches the model. Same setup as `live_ollama_stream_and_cancel`.
+#[tokio::test]
+#[ignore]
+async fn live_ollama_answers_from_attached_note() {
+    use super::context::{build, ContextRef};
+    let model = std::env::var("LLM_TEST_MODEL").expect("set LLM_TEST_MODEL");
+    let (_tmp, root, ws) = crate::workspace::test_workspace();
+    std::fs::write(root.join("week3.md"), "# Week 3\nThe course codename is BLUE HERON. The exam is on 14 March.").unwrap();
+    let history = vec![ChatMessage { role: Role::User, content: "What is the course codename? Answer with the codename only.".into() }];
+    let (system, report) = build(&ws, &[ContextRef::File { path: root.join("week3.md").display().to_string() }], &history, 16_384);
+    assert!(!report.over_budget);
+    let mut messages = vec![ChatMessage { role: Role::System, content: system.unwrap() }];
+    messages.extend(history);
+    let p = OllamaNative::new("http://127.0.0.1:11434", Some(16_384));
+    let mut text = String::new();
+    stream_chat(&build_client(), &p, &ChatRequest { model, messages }, &CancellationToken::new(), |_, d| text.push_str(d))
+        .await
+        .unwrap();
+    println!("reply: {text:?}");
+    assert!(text.to_uppercase().contains("BLUE HERON"), "{text}");
 }
