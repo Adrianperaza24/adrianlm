@@ -2,6 +2,7 @@ use tauri::{Emitter, Manager};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use crate::course;
 use crate::media_server::MediaServerInfo;
 use crate::playback::{now_secs, PlaybackStore};
 use crate::workspace::{validate_name, PathMode, WorkspaceState};
@@ -26,6 +27,9 @@ pub struct FileNode {
     pub name: String,
     pub path: String,
     pub is_dir: bool,
+    /// Set on folders marked as a course (explorer badge).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub course: Option<course::CourseMarks>,
 }
 
 /// Makes `path` the workspace root and opens the asset protocol for it.
@@ -111,6 +115,7 @@ pub fn read_dir(ws: Ws<'_>, path: String) -> Result<Vec<FileNode>, String> {
 
             Some(FileNode {
                 name,
+                course: if is_dir { course::marks(&path) } else { None },
                 path: path.to_string_lossy().to_string(),
                 is_dir,
             })
@@ -865,26 +870,37 @@ pub fn create_excalidraw_asset(ws: Ws<'_>, md_path: String, name: String) -> Res
             .map_err(|e| format!("create_excalidraw_asset: cannot create asset dir: {}", e))?;
     }
 
-    // Minimal valid Excalidraw JSON — dark background matches Catppuccin Mocha base
-    let skeleton = serde_json::json!({
-        "type": "excalidraw",
-        "version": 2,
-        "source": "adrianlm",
-        "elements": [],
-        "appState": {
-            "viewBackgroundColor": "#1e1e2e"
-        },
-        "files": {}
-    });
-    let content = serde_json::to_string_pretty(&skeleton)
-        .map_err(|e| format!("create_excalidraw_asset: serialise failed: {}", e))?;
-
-    std::fs::write(&abs_path, content)
+    std::fs::write(&abs_path, course::empty_scene_json())
         .map_err(|e| format!("create_excalidraw_asset: cannot write asset: {}", e))?;
 
     // Return relative path from the md file's directory
     let rel = format!("./assets/{}/{}", md_stem, file_name);
     Ok(rel)
+}
+
+/// The course `path` belongs to (roadmap §4). See `course::resolve_course`.
+#[tauri::command]
+pub fn resolve_course(ws: Ws<'_>, path: String) -> Result<String, String> {
+    course::resolve_course(&ws, Path::new(&path)).map(|p| path_string(&p))
+}
+
+/// Course badge for one folder (used for the workspace root header).
+#[tauri::command]
+pub fn course_status(ws: Ws<'_>, folder: String) -> Result<Option<course::CourseMarks>, String> {
+    course::course_status(&ws, Path::new(&folder))
+}
+
+/// "Mark as course": creates `<folder>/.adrianlm/`.
+#[tauri::command]
+pub fn mark_course(ws: Ws<'_>, folder: String) -> Result<String, String> {
+    course::mark_course(&ws, Path::new(&folder)).map(|p| path_string(&p))
+}
+
+/// "Open course whiteboard": creates `.adrianlm/whiteboard.excalidraw` in the
+/// course of `folder` on first use and returns its path.
+#[tauri::command]
+pub fn ensure_course_whiteboard(ws: Ws<'_>, folder: String) -> Result<String, String> {
+    course::ensure_course_whiteboard(&ws, Path::new(&folder)).map(|p| path_string(&p))
 }
 
 #[tauri::command]
@@ -1133,6 +1149,7 @@ pub fn get_templates(ws: Ws<'_>) -> Result<Vec<FileNode>, String> {
             name: file_name,
             path: path_string(&path),
             is_dir: path.is_dir(),
+            course: None,
         });
     }
     result.sort_by(|a, b| match (a.is_dir, b.is_dir) {
