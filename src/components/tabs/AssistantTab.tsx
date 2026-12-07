@@ -12,6 +12,7 @@ import { sameScope, type ChatScope } from "../../lib/chats";
 import { insertIntoNote, useNoteTarget } from "../../store/noteEditorStore";
 import type { SummaryProgress } from "../../lib/llm";
 import { linkTimestamps } from "../../lib/references";
+import { useMentions } from "./AssistantMentions";
 
 /**
  * Assistant tab (roadmap L3). All state lives in `assistantStore`, keyed by
@@ -143,6 +144,7 @@ export function AssistantTab({ node }: { node: TabNode }) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickToBottom = useRef(true);
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const mentions = useMentions({ convKey: key, draft, setDraft, inputRef });
 
   useEffect(() => {
     if (!loaded) void load().catch(() => {});
@@ -325,22 +327,31 @@ export function AssistantTab({ node }: { node: TabNode }) {
         <AssistantContextBar convKey={key} conv={conv} />
       </div>
       <form
-        className="p-2"
+        className="relative p-2"
         onSubmit={(e) => {
           e.preventDefault();
           submit();
         }}
       >
+        {mentions.menu}
         <div className="flex items-end gap-2 rounded border border-subtle bg-hover px-2 py-1.5 focus-within:border-accent">
           <textarea
             ref={inputRef}
             aria-label="Message"
             rows={Math.min(8, Math.max(1, draft.split("\n").length))}
             className="flex-1 resize-none bg-transparent text-[13px] text-primary placeholder:text-muted focus:outline-none"
-            placeholder={conv.providerId ? "Message the assistant" : "Add a provider first"}
+            placeholder={conv.providerId ? "Message the assistant (@ to attach a file)" : "Add a provider first"}
             value={draft}
-            onChange={(e) => setDraft(e.target.value)}
+            onChange={(e) => {
+              setDraft(e.target.value);
+              mentions.syncCaret();
+            }}
+            onSelect={mentions.syncCaret}
             onKeyDown={(e) => {
+              if (mentions.onKeyDown(e)) {
+                e.preventDefault();
+                return;
+              }
               if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                 e.preventDefault();
                 submit();
