@@ -12,7 +12,9 @@ fn path_string(p: &Path) -> String {
     p.to_string_lossy().to_string()
 }
 
-const ALLOWED_EXTENSIONS: &[&str] = &["md", "excalidraw", "mp4", "mp3", "wav", "pdf", "txt"];
+const ALLOWED_EXTENSIONS: &[&str] = &[
+    "md", "excalidraw", "mp4", "mp3", "wav", "m4a", "flac", "ogg", "pdf", "txt",
+];
 
 /// Tauri managed state: maps absolute file path → child process PID.
 /// Used to cancel running transcription jobs.

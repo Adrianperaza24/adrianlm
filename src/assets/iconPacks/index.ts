@@ -30,6 +30,10 @@ export const EXT_ICON_MAP: Record<string, keyof IconPack["icons"]> = {
   mp4: "mp4",
   mp3: "mp3",
   wav: "wav",
+  // No dedicated icons: use the music-note audio icon.
+  m4a: "mp3",
+  flac: "mp3",
+  ogg: "mp3",
   pdf: "pdf",
 };
 

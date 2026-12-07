@@ -240,6 +240,9 @@ fn handle(stream: TcpStream, ctx: &Ctx) -> std::io::Result<()> {
         "mp4" => "video/mp4",
         "mp3" => "audio/mpeg",
         "wav" => "audio/wav",
+        "m4a" => "audio/mp4",
+        "flac" => "audio/flac",
+        "ogg" => "audio/ogg",
         "webm" => "video/webm",
         _ => "application/octet-stream",
     };

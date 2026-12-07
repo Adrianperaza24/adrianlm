@@ -249,6 +249,23 @@ body,
   background: var(--accent) !important;
 }
 
+/* Audio tab (M1): Plyr's audio bar defaults to a white background. */
+.audio-player-tab {
+  --plyr-audio-controls-background: var(--bg-surface);
+  --plyr-audio-control-color: var(--text-secondary);
+  --plyr-audio-control-color-hover: var(--text-primary);
+  --plyr-audio-progress-buffered-background: var(--bg-hover);
+  --plyr-audio-range-track-background: var(--bg-hover);
+  --plyr-menu-background: var(--bg-overlay);
+  --plyr-menu-color: var(--text-secondary);
+  --plyr-menu-arrow-color: var(--bg-overlay);
+}
+
+.audio-player-tab .plyr__menu__container {
+  border: 1px solid var(--border-color) !important;
+  border-radius: 6px !important;
+}
+
 /* ─────────────────────────────────────────────────────────────────────────── */
 
 /* ─── Notebook prose styles ──────────────────────────────────────────────── */
