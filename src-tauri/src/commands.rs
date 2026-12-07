@@ -3,6 +3,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use crate::course;
+use crate::file_ops;
+use crate::transcript;
 use crate::media_server::MediaServerInfo;
 use crate::playback::{now_secs, PlaybackStore};
 use crate::workspace::{validate_name, PathMode, WorkspaceState};
@@ -285,36 +287,19 @@ pub fn get_platform() -> &'static str {
 /// e.g. "/foo/lecture.mp4" → "/foo/lecture.transcription.json"
 #[tauri::command]
 pub fn get_transcript_path(ws: Ws<'_>, file_path: String) -> Result<String, String> {
-    let media = ws.resolve_in_root(&file_path, PathMode::Existing)?;
-    let out = ws.resolve_in_root(transcript_path_for(&media)?, PathMode::New)?;
-    Ok(path_string(&out))
-}
-
-fn transcript_path_for(media: &Path) -> Result<PathBuf, String> {
-    let stem = media
-        .file_stem()
-        .ok_or_else(|| format!("No file name in \"{}\"", media.display()))?
-        .to_string_lossy();
-    Ok(media.with_file_name(format!("{}.transcription.json", stem)))
+    transcript::transcript_path(&ws, Path::new(&file_path)).map(|p| path_string(&p))
 }
 
 /// Reads the companion .transcription.json for a media file.
 #[tauri::command]
 pub fn read_transcript(ws: Ws<'_>, file_path: String) -> Result<serde_json::Value, String> {
-    let media = ws.resolve_in_root(&file_path, PathMode::Existing)?;
-    let out_path = ws.resolve_in_root(transcript_path_for(&media)?, PathMode::Existing)?;
-    let raw = std::fs::read_to_string(&out_path)
-        .map_err(|e| format!("Cannot read {}: {}", out_path.display(), e))?;
-    serde_json::from_str(&raw).map_err(|e| e.to_string())
+    transcript::read_transcript(&ws, Path::new(&file_path))
 }
 
 /// Writes (overwrites) the companion .transcription.json for a media file.
 #[tauri::command]
 pub fn save_transcript(ws: Ws<'_>, file_path: String, data: serde_json::Value) -> Result<(), String> {
-    let media = ws.resolve_in_root(&file_path, PathMode::Existing)?;
-    let out_path = ws.resolve_in_root(transcript_path_for(&media)?, PathMode::New)?;
-    let pretty = serde_json::to_string_pretty(&data).map_err(|e| e.to_string())?;
-    std::fs::write(&out_path, pretty).map_err(|e| format!("Cannot write {}: {}", out_path.display(), e))
+    transcript::save_transcript(&ws, Path::new(&file_path), &data)
 }
 
 /// Spawns the Python transcription sidecar and streams NDJSON progress events
@@ -579,7 +564,7 @@ pub async fn transcribe_file(
     // The sidecar reads this file and writes its .transcription.json next to it,
     // so both must lie in the workspace.
     let input = ws.resolve_in_root(&file_path, PathMode::Existing)?;
-    ws.resolve_in_root(transcript_path_for(&input)?, PathMode::New)?;
+    ws.resolve_in_root(transcript::transcript_path_for(&input)?, PathMode::New)?;
     let script = format!("{}/../sidecar/transcriber.py", env!("CARGO_MANIFEST_DIR"));
     let model_name = model.unwrap_or_else(|| "large-v3-turbo".to_string());
     let app_data_dir = app.path().app_data_dir().ok();
@@ -906,47 +891,13 @@ pub fn ensure_course_whiteboard(ws: Ws<'_>, folder: String) -> Result<String, St
 #[tauri::command]
 pub fn create_file(ws: Ws<'_>, path: String, content: String) -> Result<(), String> {
     let p = ws.resolve_in_root(&path, PathMode::New)?;
-    create_new_file(&p, &content)
-}
-
-fn display_name(p: &Path) -> String {
-    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path_string(p))
-}
-
-/// Creates `p` (and missing parent folders) with `content`. Refuses when
-/// anything already exists at `p`: New File must never truncate a file.
-/// `create_new` makes the check and the creation one atomic step.
-fn create_new_file(p: &Path, content: &str) -> Result<(), String> {
-    use std::io::Write;
-    if let Some(parent) = p.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("Cannot create parent folder of \"{}\": {}", display_name(p), e))?;
-    }
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(p)
-        .map_err(|e| match e.kind() {
-            std::io::ErrorKind::AlreadyExists => format!("\"{}\" already exists", display_name(p)),
-            _ => format!("Cannot create \"{}\": {}", display_name(p), e),
-        })?;
-    file.write_all(content.as_bytes())
-        .map_err(|e| format!("Cannot write \"{}\": {}", display_name(p), e))
-}
-
-/// Creates folder `p` (and missing parents). Refuses when anything already
-/// exists at `p`, so the user learns the name is taken.
-fn create_new_folder(p: &Path) -> Result<(), String> {
-    if std::fs::symlink_metadata(p).is_ok() {
-        return Err(format!("\"{}\" already exists", display_name(p)));
-    }
-    std::fs::create_dir_all(p).map_err(|e| format!("Cannot create folder \"{}\": {}", display_name(p), e))
+    file_ops::create_new_file(&p, content.as_bytes())
 }
 
 #[tauri::command]
 pub fn create_folder(ws: Ws<'_>, path: String) -> Result<(), String> {
     let p = ws.resolve_in_root(&path, PathMode::New)?;
-    create_new_folder(&p)
+    file_ops::create_new_folder(&p)
 }
 
 /// Deletes the entry itself; a symlink is removed, never its target.
@@ -982,54 +933,9 @@ pub fn rename_path(ws: Ws<'_>, old_path: String, new_path: String) -> Result<(),
 
 /// Recursive copy. Symlinks are skipped so a copy never pulls in content from
 /// outside the workspace.
-fn copy_dir_all(src: &Path, dst: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dst)?;
-    for entry in std::fs::read_dir(src)? {
-        let entry = entry?;
-        let ty = entry.file_type()?;
-        if ty.is_symlink() {
-            continue;
-        }
-        let dest_child = dst.join(entry.file_name());
-        if ty.is_dir() {
-            copy_dir_all(&entry.path(), &dest_child)?;
-        } else {
-            std::fs::copy(entry.path(), dest_child)?;
-        }
-    }
-    Ok(())
-}
-
 #[tauri::command]
 pub fn duplicate_path(ws: Ws<'_>, src_path: String) -> Result<String, String> {
-    // `entry` locates the copy (next to the entry itself, even if it is a link);
-    // `src` is the guarded content that gets copied.
-    let entry = ws.resolve_in_root(&src_path, PathMode::ExistingNoFollow)?;
-    let src = ws.resolve_in_root(&src_path, PathMode::Existing)?;
-
-    let parent = entry.parent().ok_or_else(|| "Cannot get parent directory".to_string())?;
-    let stem = entry.file_stem().unwrap_or_default().to_string_lossy();
-    let ext = entry.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
-
-    let mut candidate_name = format!("{} copy{}", stem, ext);
-    let mut candidate_path = parent.join(&candidate_name);
-    let mut counter = 2;
-    while std::fs::symlink_metadata(&candidate_path).is_ok() {
-        candidate_name = format!("{} copy {}{}", stem, counter, ext);
-        candidate_path = parent.join(&candidate_name);
-        counter += 1;
-    }
-    let candidate_path = ws.resolve_in_root(&candidate_path, PathMode::New)?;
-
-    if src.is_dir() {
-        copy_dir_all(&src, &candidate_path)
-            .map_err(|e| format!("duplicate_path: failed to copy dir: {}", e))?;
-    } else {
-        std::fs::copy(&src, &candidate_path)
-            .map_err(|e| format!("duplicate_path: failed to copy file: {}", e))?;
-    }
-
-    Ok(path_string(&candidate_path))
+    file_ops::duplicate_path(&ws, Path::new(&src_path)).map(|p| path_string(&p))
 }
 
 #[tauri::command]
@@ -1061,79 +967,14 @@ pub fn reveal_in_finder(ws: Ws<'_>, path: String) -> Result<(), String> {
     Ok(())
 }
 
-/// `<root>/.templates`, guarded (it may not be a symlink leading outside).
-fn templates_dir(ws: &WorkspaceState) -> Result<PathBuf, String> {
-    let root = ws.require_root()?;
-    Ok(ws.resolve_in_root(root.join(".templates"), PathMode::New)?)
-}
-
 #[tauri::command]
 pub fn seed_default_templates(ws: Ws<'_>) -> Result<Vec<String>, String> {
-    let templates_dir = templates_dir(&ws)?;
-    std::fs::create_dir_all(&templates_dir)
-        .map_err(|e| format!("Failed to create .templates dir: {}", e))?;
-
-    let mut created = Vec::new();
-
-    // 1. Daily Note.md
-    let daily_note_path = templates_dir.join("Daily Note.md");
-    if !daily_note_path.exists() {
-        let content = "# {{TITLE}}\n\nDate: {{DATE}}\n\n## Goals for Today\n- [ ] \n\n## Notes\n\n";
-        std::fs::write(&daily_note_path, content).map_err(|e| e.to_string())?;
-        created.push("Daily Note.md".to_string());
-    }
-
-    // 2. Blank Note.md
-    let blank_note_path = templates_dir.join("Blank Note.md");
-    if !blank_note_path.exists() {
-        let content = "# {{TITLE}}\n\nCreated: {{DATE}}\n\n";
-        std::fs::write(&blank_note_path, content).map_err(|e| e.to_string())?;
-        created.push("Blank Note.md".to_string());
-    }
-
-    // 3. Excalidraw Canvas.excalidraw
-    let excal_path = templates_dir.join("Excalidraw Canvas.excalidraw");
-    if !excal_path.exists() {
-        let skeleton = serde_json::json!({
-            "type": "excalidraw",
-            "version": 2,
-            "source": "adrianlm",
-            "elements": [],
-            "appState": {
-                "viewBackgroundColor": "#1e1e2e"
-            },
-            "files": {}
-        });
-        let content = serde_json::to_string_pretty(&skeleton).map_err(|e| e.to_string())?;
-        std::fs::write(&excal_path, content).map_err(|e| e.to_string())?;
-        created.push("Excalidraw Canvas.excalidraw".to_string());
-    }
-
-    // 4. Default Folder template
-    let default_folder = templates_dir.join("Default Folder");
-    if !default_folder.exists() {
-        std::fs::create_dir_all(&default_folder).map_err(|e| e.to_string())?;
-        let readme = default_folder.join("README.md");
-        std::fs::write(&readme, "# {{TITLE}}\n\nFolder initialized on {{DATE}}.\n").map_err(|e| e.to_string())?;
-        created.push("Default Folder".to_string());
-    }
-
-    // 5. Course Module template
-    let course_module = templates_dir.join("Course Module");
-    if !course_module.exists() {
-        std::fs::create_dir_all(&course_module).map_err(|e| e.to_string())?;
-        std::fs::create_dir_all(course_module.join("assets")).map_err(|e| e.to_string())?;
-        let module_md = course_module.join("{{TITLE}}.md");
-        std::fs::write(&module_md, "# Module: {{TITLE}}\n\nDate: {{DATE}}\n\n## Overview\n\n## Lectures & Notes\n\n").map_err(|e| e.to_string())?;
-        created.push("Course Module".to_string());
-    }
-
-    Ok(created)
+    file_ops::seed_default_templates(&ws)
 }
 
 #[tauri::command]
 pub fn get_templates(ws: Ws<'_>) -> Result<Vec<FileNode>, String> {
-    let templates_dir = templates_dir(&ws)?;
+    let templates_dir = file_ops::templates_dir(&ws)?;
     if !templates_dir.exists() {
         return Ok(Vec::new());
     }
@@ -1169,145 +1010,13 @@ pub fn apply_template(
     date_str: String,
     is_dir: bool,
 ) -> Result<String, String> {
-    // Both strings are substituted into file names below.
-    validate_name(&provided_name)?;
-    validate_name(&date_str)?;
-
-    let templates = templates_dir(&ws)?;
-    let src = ws.resolve_in_root(&template_path, PathMode::Existing)?;
-    if !src.starts_with(&templates) {
-        return Err(format!("Template is not in the workspace .templates folder: {}", template_path));
-    }
-    let target = ws.resolve_in_root(&target_dir, PathMode::New)?;
-    if !target.exists() {
-        std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
-    }
-
-    if is_dir {
-        let new_dir_path = ws.resolve_in_root(target.join(&provided_name), PathMode::New)?;
-        copy_template_recursive(&src, &new_dir_path, &provided_name, &date_str)?;
-        Ok(path_string(&new_dir_path))
-    } else {
-        let mut final_name = provided_name.clone();
-        if let Some(ext) = src.extension().map(|e| e.to_string_lossy()) {
-            let ext_str = format!(".{}", ext);
-            if !final_name.ends_with(&ext_str) {
-                final_name = format!("{}{}", final_name, ext_str);
-            }
-        }
-        let new_file_path = ws.resolve_in_root(target.join(&final_name), PathMode::New)?;
-        copy_template_file(&src, &new_file_path, &provided_name, &date_str)?;
-        Ok(path_string(&new_file_path))
-    }
-}
-
-/// `provided_name` and `date_str` are validated single names, so the
-/// substituted child names cannot contain separators. Symlinks are skipped.
-fn copy_template_recursive(
-    src_dir: &Path,
-    dest_dir: &Path,
-    provided_name: &str,
-    date_str: &str,
-) -> Result<(), String> {
-    std::fs::create_dir_all(dest_dir).map_err(|e| e.to_string())?;
-
-    for entry in std::fs::read_dir(src_dir).map_err(|e| e.to_string())?.filter_map(|e| e.ok()) {
-        let file_name = entry.file_name().to_string_lossy().to_string();
-        if file_name.starts_with('.') {
-            continue;
-        }
-        let Ok(file_type) = entry.file_type() else { continue };
-        if file_type.is_symlink() {
-            continue;
-        }
-
-        let new_name = file_name
-            .replace("{{TITLE}}", provided_name)
-            .replace("{{DATE}}", date_str);
-
-        let src_child = entry.path();
-        let dest_child = dest_dir.join(new_name);
-
-        if file_type.is_dir() {
-            copy_template_recursive(&src_child, &dest_child, provided_name, date_str)?;
-        } else {
-            copy_template_file(&src_child, &dest_child, provided_name, date_str)?;
-        }
-    }
-    Ok(())
-}
-
-fn copy_template_file(
-    src_path: &Path,
-    dest_path: &Path,
-    provided_name: &str,
-    date_str: &str,
-) -> Result<(), String> {
-    if let Some(parent) = dest_path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-
-    if let Ok(content) = std::fs::read_to_string(src_path) {
-        let processed = content
-            .replace("{{TITLE}}", provided_name)
-            .replace("{{DATE}}", date_str);
-        std::fs::write(dest_path, processed).map_err(|e| e.to_string())?;
-    } else {
-        std::fs::copy(src_path, dest_path).map_err(|e| e.to_string())?;
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-mod create_tests {
-    use super::{create_new_file, create_new_folder};
-    use std::fs;
-    use tempfile::TempDir;
-
-    #[test]
-    fn new_file_written_with_missing_parents() {
-        let tmp = TempDir::new().unwrap();
-        let p = tmp.path().join("Week 1/notes.md");
-        create_new_file(&p, "# Notes").unwrap();
-        assert_eq!(fs::read_to_string(&p).unwrap(), "# Notes");
-    }
-
-    #[test]
-    fn existing_file_is_never_overwritten() {
-        let tmp = TempDir::new().unwrap();
-        let p = tmp.path().join("notes.md");
-        fs::write(&p, "precious").unwrap();
-
-        let err = create_new_file(&p, "").unwrap_err();
-        assert_eq!(err, "\"notes.md\" already exists");
-        assert_eq!(fs::read_to_string(&p).unwrap(), "precious");
-    }
-
-    #[test]
-    fn existing_folder_or_link_blocks_new_file() {
-        let tmp = TempDir::new().unwrap();
-        fs::create_dir(tmp.path().join("dir.md")).unwrap();
-        assert!(create_new_file(&tmp.path().join("dir.md"), "").is_err());
-
-        let target = tmp.path().join("target.md");
-        fs::write(&target, "keep").unwrap();
-        std::os::unix::fs::symlink(&target, tmp.path().join("link.md")).unwrap();
-        assert!(create_new_file(&tmp.path().join("link.md"), "x").is_err());
-        assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
-    }
-
-    #[test]
-    fn new_folder_created_and_existing_refused() {
-        let tmp = TempDir::new().unwrap();
-        let p = tmp.path().join("Course/Week 1");
-        create_new_folder(&p).unwrap();
-        assert!(p.is_dir());
-
-        fs::write(p.join("a.md"), "x").unwrap();
-        assert_eq!(create_new_folder(&p).unwrap_err(), "\"Week 1\" already exists");
-        assert!(p.join("a.md").exists());
-
-        fs::write(tmp.path().join("file"), "x").unwrap();
-        assert!(create_new_folder(&tmp.path().join("file")).is_err());
-    }
+    file_ops::apply_template(
+        &ws,
+        Path::new(&template_path),
+        Path::new(&target_dir),
+        &provided_name,
+        &date_str,
+        is_dir,
+    )
+    .map(|p| path_string(&p))
 }
