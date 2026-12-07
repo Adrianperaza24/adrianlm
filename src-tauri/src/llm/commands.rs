@@ -332,6 +332,19 @@ fn register(llm: &LlmState, request_id: &str) -> Result<CancellationToken, Strin
     Ok(token)
 }
 
+/// Check paths cited in reference links (L8); only allowed, existing files
+/// get an `abs` path to open.
+#[tauri::command]
+pub async fn llm_check_refs(ws: tauri::State<'_, WorkspaceState>, paths: Vec<String>) -> Result<Vec<context::RefTarget>, String> {
+    if paths.len() > 64 {
+        return Err("Too many references".into());
+    }
+    let ws = ws.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || context::check_refs(&ws, &paths))
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// Stop a running chat. Returns false if it was not running (already ended).
 #[tauri::command]
 pub fn llm_cancel(llm: Llm<'_>, request_id: String) -> Result<bool, String> {

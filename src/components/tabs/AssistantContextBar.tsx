@@ -4,6 +4,8 @@ import { isMediaTab, isNoteTab, openFileTabs, type OpenFileTab } from "../../lib
 import { historyFor, refLabel, useAssistantStore, type Conversation } from "../../store/assistantStore";
 import { useLayoutStore } from "../../store/layoutStore";
 import { useSelectionStore } from "../../store/selectionStore";
+import { openReference } from "../../lib/references";
+import { canRoute } from "../../lib/tabRouter";
 
 /**
  * Attached context for one conversation (L4): chips, an attach menu and the
@@ -13,6 +15,12 @@ import { useSelectionStore } from "../../store/selectionStore";
 
 function fmtTokens(n: number): string {
   return n < 1000 ? `${n}` : `${(n / 1000).toFixed(n < 10_000 ? 1 : 0)}k`;
+}
+
+/** The file a chip opens (L8): the note, the media of a transcript, or the selection's file. */
+function chipTarget(r: ContextRef): string | null {
+  const p = r.kind === "transcript" ? r.mediaPath : r.path;
+  return p && canRoute(p) ? p : null;
 }
 
 function chipTitle(r: ContextRef, item: ContextItemReport | undefined): string {
@@ -97,6 +105,7 @@ export function AssistantContextBar({ convKey, conv }: { convKey: string; conv: 
       <div className="flex flex-wrap items-center gap-1">
         {attachments.map((r, i) => {
           const item = items[i];
+          const target = chipTarget(r);
           const tone = item?.error
             ? "border-red-400/50 text-red-300"
             : item?.truncated
@@ -109,7 +118,23 @@ export function AssistantContextBar({ convKey, conv }: { convKey: string; conv: 
               className={`group flex max-w-[220px] items-center gap-1 rounded border bg-hover px-1.5 py-0.5 text-[11px] ${tone}`}
             >
               <span className="text-muted">{r.kind === "transcript" ? "▶" : r.kind === "selection" ? "❝" : "≡"}</span>
-              <span className="truncate">{item?.label ?? refLabel(r)}</span>
+              {target ? (
+                <button
+                  type="button"
+                  className="truncate hover:text-primary hover:underline"
+                  title={`Open ${target}`}
+                  onClick={() =>
+                    openReference(
+                      target,
+                      r.kind === "transcript" && r.startSec ? { kind: "time", seconds: r.startSec } : null,
+                    )
+                  }
+                >
+                  {item?.label ?? refLabel(r)}
+                </button>
+              ) : (
+                <span className="truncate">{item?.label ?? refLabel(r)}</span>
+              )}
               {item && !item.error && <span className="shrink-0 text-muted">~{fmtTokens(item.usedTokens)}</span>}
               <button
                 type="button"

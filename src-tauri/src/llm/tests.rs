@@ -875,6 +875,55 @@ async fn live_ollama_answers_from_attached_note() {
     assert!(text.to_uppercase().contains("BLUE HERON"), "{text}");
 }
 
+/// L8: the model cites the attached note as an `adrianlm://open` link whose
+/// path passes `check_ref`. Same setup as `live_ollama_stream_and_cancel`.
+#[tokio::test]
+#[ignore]
+async fn live_ollama_cites_attached_note() {
+    use super::context::{build, check_ref, ContextRef};
+    let model = std::env::var("LLM_TEST_MODEL").expect("set LLM_TEST_MODEL");
+    let (_tmp, root, ws) = crate::workspace::test_workspace();
+    std::fs::create_dir_all(root.join("week 3")).unwrap();
+    std::fs::write(
+        root.join("week 3/linear algebra.md"),
+        "# Week 3\n\n## Matrix rank\nThe rank is the number of linearly independent rows.\n\n## Determinants\nA matrix is invertible iff its determinant is non-zero.",
+    )
+    .unwrap();
+    let history = vec![ChatMessage { role: Role::User, content: "When is a matrix invertible? Cite the section.".into() }];
+    let (system, _) = build(&ws, &[ContextRef::File { path: root.join("week 3/linear algebra.md").display().to_string() }], &history, 16_384);
+    let mut messages = vec![ChatMessage { role: Role::System, content: system.unwrap() }];
+    messages.extend(history);
+    let p = OllamaNative::new("http://127.0.0.1:11434", Some(16_384));
+    let mut text = String::new();
+    stream_chat(&build_client(), &p, &ChatRequest { model, messages, ..Default::default() }, &CancellationToken::new(), |_, d| text.push_str(d))
+        .await
+        .unwrap();
+    println!("reply: {text}");
+    let start = text.find("adrianlm://open?path=").unwrap_or_else(|| panic!("no reference in: {text}"));
+    let link = &text[start + "adrianlm://open?path=".len()..];
+    let end = link.find(|c: char| c == '#' || c == ')' || c.is_whitespace()).unwrap_or(link.len());
+    let path = percent_decode(&link[..end]);
+    assert!(check_ref(&ws, &path).is_ok(), "cited path {path:?} does not resolve");
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// L5 exit criterion: a long lecture summarized on a local 8B model.
 /// `LLM_TEST_TRANSCRIPT=/path/to/x.transcription.json LLM_TEST_MODEL=gemma4:e4b
 ///  cargo test --lib live_ollama_summarizes -- --ignored --nocapture`

@@ -74,6 +74,9 @@ pub struct StoredMessage {
     /// Transcript summary: number of parts (L5).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parts: Option<u32>,
+    /// Transcript summary: the media file its timestamps refer to (L8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -414,6 +417,7 @@ mod tests {
             model: None,
             usage: None,
             parts: None,
+            source: None,
         }
     }
 

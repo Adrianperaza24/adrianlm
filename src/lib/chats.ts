@@ -18,6 +18,7 @@ export interface StoredMessage {
   model?: string;
   usage?: Usage | null;
   parts?: number;
+  source?: string;
 }
 
 export interface Chat {

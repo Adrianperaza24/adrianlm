@@ -6,6 +6,7 @@ import { MarkdownSourceEditor, type MarkdownSourceEditorHandle } from "../notebo
 import { noteEditorFocused, registerNoteEditor } from "../../store/noteEditorStore";
 import { DocumentOutline } from "../notebook/DocumentOutline";
 import { createExcalidrawDiagram } from "../../lib/notebookAssetService";
+import { findHeading, useReferenceStore } from "../../lib/references";
 
 interface Props {
   node: TabNode;
@@ -170,6 +171,29 @@ export function NotebookTab({ node }: Props) {
     return { words, chars, readTime };
   }, [mdContent]);
 
+  // A reference opened this note at a heading (L8). The editor renders
+  // after the content loads, so look for the heading for a short while.
+  const proseRef = useRef<HTMLDivElement | null>(null);
+  const pendingSlug = useReferenceStore((s) => (s.pending?.path === filePath ? s.pending.slug : null));
+  const loaded = mdContent !== null;
+  useEffect(() => {
+    if (!pendingSlug || !loaded) return;
+    let tries = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const attempt = () => {
+      const root = proseRef.current;
+      const h = root ? findHeading(root, pendingSlug) : null;
+      if (h || ++tries >= 15) {
+        h?.scrollIntoView({ behavior: "smooth", block: "start" });
+        useReferenceStore.setState({ pending: null });
+        return;
+      }
+      timer = setTimeout(attempt, 150);
+    };
+    attempt();
+    return () => clearTimeout(timer);
+  }, [pendingSlug, loaded, viewMode]);
+
   const handleSelectHeading = (text: string) => {
     setShowOutline(false);
     const headings = document.querySelectorAll(
@@ -310,7 +334,7 @@ export function NotebookTab({ node }: Props) {
       )}
 
       {/* Editor pane */}
-      <div className="flex-1 overflow-y-auto min-h-0">
+      <div ref={proseRef} className="flex-1 overflow-y-auto min-h-0">
         {viewMode === "live" ? (
           <div className="h-full px-4 py-4">
             <div

@@ -1,18 +1,25 @@
-import ReactMarkdown from "react-markdown";
+import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { remarkExcalidraw } from "../../lib/remarkExcalidraw";
 import { ExcalidrawSnippet } from "./ExcalidrawSnippet";
 import type { Components } from "react-markdown";
 import type { ReactNode } from "react";
+import { REF_PREFIX, parseRef } from "../../lib/references";
+import { RefLink } from "./RefLink";
 
 interface Props {
   content: string;
   /** The note's path, used to resolve Excalidraw embeds. Omit for text that is
    *  not a note (assistant replies): embeds are then not expanded. */
   mdFilePath?: string;
+  /** Make `adrianlm://open?…` reference links clickable (assistant replies, L8). */
+  references?: boolean;
 }
 
-export function MarkdownRenderer({ content, mdFilePath }: Props) {
+/** Keep reference links (default sanitising drops unknown protocols). */
+const refUrlTransform = (url: string) => (url.startsWith(REF_PREFIX) ? url : defaultUrlTransform(url));
+
+export function MarkdownRenderer({ content, mdFilePath, references }: Props) {
   const components: Components & {
     "excalidraw-embed"?: (props: { path?: string }) => ReactNode;
   } = {
@@ -33,6 +40,8 @@ export function MarkdownRenderer({ content, mdFilePath }: Props) {
 
     // Prevent in-WebView navigation — links are display-only in the notebook
     a({ href, children }) {
+      const ref = references ? parseRef(href) : null;
+      if (ref) return <RefLink parsed={ref}>{children}</RefLink>;
       return (
         <a
           href={href}
@@ -49,6 +58,7 @@ export function MarkdownRenderer({ content, mdFilePath }: Props) {
     <ReactMarkdown
       remarkPlugins={mdFilePath ? [remarkGfm, remarkExcalidraw] : [remarkGfm]}
       components={components as Components}
+      urlTransform={references ? refUrlTransform : defaultUrlTransform}
     >
       {content}
     </ReactMarkdown>

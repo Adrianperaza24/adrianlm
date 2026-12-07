@@ -161,7 +161,16 @@ export function MediaPlayerTab({ node, kind }: Props) {
       restoreStarted = true;
       savedPosition.then((saved) => {
         if (disposed) return;
-        if (saved && saved > 1) player.currentTime = saved;
+        // A reference opened this tab at a time (L8): that wins over the
+        // saved position. Requests made before the player could take them
+        // are still in the store.
+        const req = useTranscriptionStore.getState().seekRequest;
+        if (req?.filePath === filePath) {
+          player.currentTime = req.time;
+          useTranscriptionStore.getState().clearSeekRequest();
+        } else if (saved && saved > 1) {
+          player.currentTime = saved;
+        }
         restored = true;
       });
     };
@@ -229,7 +238,8 @@ export function MediaPlayerTab({ node, kind }: Props) {
   useEffect(() => {
     return useTranscriptionStore.subscribe((state) => {
       const req = state.seekRequest;
-      if (req?.filePath === filePath && playerRef.current) {
+      // Before the first canplay the restore step applies it (see onCanPlay).
+      if (req?.filePath === filePath && playerRef.current && playerRef.current.duration > 0) {
         playerRef.current.currentTime = req.time;
         useTranscriptionStore.getState().clearSeekRequest();
       }
