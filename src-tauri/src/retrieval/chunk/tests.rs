@@ -271,3 +271,59 @@ fn live_chunk_file() {
     println!("{} chunks, max {max} tokens", chunks.len());
     assert!(max <= TARGET_TOKENS + 5);
 }
+
+// --- PDFs (R7) ---------------------------------------------------------------
+
+#[test]
+fn pdf_pages_are_cleaned() {
+    assert_eq!(clean_page("  \r\nThe e\u{fb00}ect of \u{fb01}nite\u{a0}sets  \n\n\n\nnext\u{0}\n\n"), "The effect of finite sets\n\nnext");
+    assert_eq!(clean_page(" \n\t\n"), "");
+}
+
+#[test]
+fn short_pdf_pages_are_joined_and_long_ones_cut() {
+    let slide = |n: usize| format!("Slide {n}: posterior predictive checks.");
+    let long = "The posterior distribution combines the prior and the likelihood. ".repeat(60);
+    let pages = vec![slide(1), String::new(), slide(3), "  ".into(), long.clone(), slide(6), slide(7)];
+    let chunks = chunk_pdf(&pages);
+
+    // Pages 1 and 3 (2 and 4 have no text) join; page 5 is cut; 6–7 join.
+    assert_eq!(chunks[0].pages, Some((1, 3)));
+    assert_eq!(chunks[0].text, format!("{}\n\n{}", slide(1), slide(3)));
+    let five: Vec<&Chunk> = chunks.iter().filter(|c| c.pages == Some((5, 5))).collect();
+    assert!(five.len() >= 3, "{}", five.len());
+    assert!(five.iter().all(|c| c.text.chars().count() <= MAX_CHARS));
+    assert_eq!(chunks.last().unwrap().pages, Some((6, 7)));
+    assert_eq!(chunks.len(), five.len() + 2);
+    for c in &chunks {
+        assert_eq!(c.kind, ChunkKind::Pdf);
+        assert_eq!(c.tokens, estimate_tokens(&c.text));
+        assert!(c.slug.is_none() && c.lines.is_none() && c.start.is_none());
+    }
+
+    // Anchor, label and embedded text.
+    assert_eq!(chunks[0].anchor().as_deref(), Some("page=1"));
+    assert_eq!(chunks[0].page_label().as_deref(), Some("p. 1–3"));
+    assert_eq!(five[0].page_label().as_deref(), Some("p. 5"));
+    assert!(five[0].embed_text("bda3.pdf").starts_with("bda3.pdf · p. 5\n\nThe posterior"));
+
+    // A group never grows past the target.
+    let many: Vec<String> = (1..=40).map(slide).collect();
+    let chunks = chunk_pdf(&many);
+    assert!(chunks.len() > 1);
+    assert!(chunks.iter().all(|c| c.text.chars().count() <= MAX_CHARS));
+    let covered: u32 = chunks.iter().map(|c| c.pages.unwrap().1 - c.pages.unwrap().0 + 1).sum();
+    assert_eq!(covered, 40);
+    assert!(chunk_pdf(&[String::new(), " ".into()]).is_empty());
+}
+
+#[test]
+fn pdf_chunks_roundtrip_and_old_chunks_have_no_pages() {
+    let c = chunk_pdf(&["One page.".to_string()]).remove(0);
+    let json = serde_json::to_value(&c).unwrap();
+    assert_eq!(json["kind"], "pdf");
+    assert_eq!(json["pages"], json!([1, 1]));
+    assert_eq!(serde_json::from_value::<Chunk>(json).unwrap(), c);
+    let note: Chunk = serde_json::from_value(json!({ "kind": "note", "text": "x", "tokens": 1 })).unwrap();
+    assert_eq!(note.pages, None);
+}

@@ -2,8 +2,8 @@
 //!
 //! 1. **Scan** the course (M2 filters: deny-list, dot-folders,
 //!    `node_modules`, symlinks; plus nested courses, which have their own
-//!    index): notes (`.md`) and transcripts (`X.transcription.json` next to a
-//!    media file `X.<ext>`).
+//!    index): notes (`.md`), transcripts (`X.transcription.json` next to a
+//!    media file `X.<ext>`) and PDFs (R7: text per page, see `crate::pdf`).
 //! 2. **Plan** against the existing index: a file whose size and mtime match
 //!    its entry is kept unread; others are read (through the attach guard),
 //!    and kept if their content hash still matches. Entries of files that are
@@ -28,11 +28,12 @@ use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 use walkdir::WalkDir;
 
-use super::chunk::{chunk_note, chunk_transcript, ChunkKind, CHUNKER_VERSION};
+use super::chunk::{chunk_note, chunk_pdf, chunk_transcript, ChunkKind, CHUNKER_VERSION};
 use super::store::{self, content_hash, EmbeddingId, FileData, FileEntry, Index, IndexedChunk, Meta, SkippedEntry};
 use crate::course::MARKER_DIR;
 use crate::llm::context::resolve_for_context;
 use crate::llm::{embed, LlmError, Provider};
+use crate::pdf::{PdfText, MAX_INDEX_PDF_BYTES};
 use crate::workspace::{is_denied_name, WorkspaceState};
 
 /// Media whose transcript is indexed (as in `tabRouter.ts`).
@@ -158,6 +159,15 @@ pub fn scan(course: &Path) -> (Vec<Candidate>, bool) {
                 size: md.len(),
                 mtime_ms: mtime_ms(md),
             });
+        } else if lower.ends_with(".pdf") {
+            out.push(Candidate {
+                path: rel.clone(),
+                kind: ChunkKind::Pdf,
+                source_abs: abs.clone(),
+                source_rel: None,
+                size: md.len(),
+                mtime_ms: mtime_ms(md),
+            });
         } else if let Some(stem) = rel.strip_suffix(TRANSCRIPT_SUFFIX) {
             let media = MEDIA_EXTS
                 .iter()
@@ -267,7 +277,7 @@ impl std::fmt::Display for JobError {
             JobError::Stale(r) => write!(f, "The course index must be rebuilt: {r}."),
             JobError::CloudConsent => write!(
                 f,
-                "The embedding provider is not on this computer. Indexing sends the text of every note and transcript in this course to it; confirm to continue."
+                "The embedding provider is not on this computer. Indexing sends the text of every note, transcript and PDF in this course to it; confirm to continue."
             ),
             JobError::Failed(m) => write!(f, "{m}"),
         }
@@ -363,6 +373,8 @@ pub struct Job<'a> {
     pub target: Target,
     pub rebuild: bool,
     pub cancel: CancellationToken,
+    /// How PDF text is read (a child process in the app).
+    pub pdf: PdfText,
 }
 
 fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
@@ -375,10 +387,30 @@ fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
 
 /// Read a candidate through the attach guard (inside the workspace root,
 /// not on the deny-list).
-fn read_candidate(ws: &WorkspaceState, c: &Candidate) -> Result<Vec<u8>, String> {
+fn read_candidate(ws: &WorkspaceState, c: &Candidate) -> Result<(PathBuf, Vec<u8>), String> {
     let (abs, _) = resolve_for_context(ws, &c.source_abs)?;
-    let limit = if c.kind == ChunkKind::Note { MAX_NOTE_BYTES } else { MAX_TRANSCRIPT_BYTES };
-    read_limited(&abs, limit)
+    let limit = match c.kind {
+        ChunkKind::Note => MAX_NOTE_BYTES,
+        ChunkKind::Transcript => MAX_TRANSCRIPT_BYTES,
+        ChunkKind::Pdf => MAX_INDEX_PDF_BYTES,
+    };
+    read_limited(&abs, limit).map(|b| (abs, b))
+}
+
+/// A PDF's chunks; its text is read off the async runtime.
+async fn pdf_chunks(pdf: &PdfText, abs: PathBuf, bytes: Vec<u8>) -> Result<Vec<super::chunk::Chunk>, String> {
+    if !bytes[..bytes.len().min(1024)].windows(4).any(|w| w == b"%PDF") {
+        return Err("not a valid PDF".into());
+    }
+    let pdf = pdf.clone();
+    let pages = tauri::async_runtime::spawn_blocking(move || pdf.pages(&abs, &bytes))
+        .await
+        .map_err(|e| e.to_string())??;
+    let chunks = chunk_pdf(&pages);
+    if chunks.is_empty() {
+        return Err("no text (a scanned or image-only PDF)".into());
+    }
+    Ok(chunks)
 }
 
 fn file_name(path: &str) -> &str {
@@ -470,7 +502,7 @@ impl Job<'_> {
                 return self.stop(index, waiting, out, &mut progress, on_progress, None);
             }
             progress.current = Some(c.path.clone());
-            let bytes = match read_candidate(self.ws, c) {
+            let (abs, bytes) = match read_candidate(self.ws, c) {
                 Ok(b) => b,
                 Err(reason) => {
                     waiting.remove(&c.path);
@@ -509,6 +541,7 @@ impl Job<'_> {
                 ChunkKind::Transcript => serde_json::from_slice::<serde_json::Value>(&bytes)
                     .map_err(|e| format!("invalid transcript: {e}"))
                     .and_then(|v| chunk_transcript(&v)),
+                ChunkKind::Pdf => pdf_chunks(&self.pdf, abs, bytes).await,
             };
             let chunks = match chunks {
                 Ok(c) => c,

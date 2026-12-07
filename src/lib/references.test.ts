@@ -27,12 +27,14 @@ const {
 } = await import("./references");
 const { useTranscriptionStore } = await import("../store/transcriptionStore");
 const { useFileSystemStore } = await import("../store/fileSystemStore");
+const { usePdfNavStore } = await import("./pdf");
 
 beforeEach(() => {
   routed.length = 0;
   clearRefCache();
   useReferenceStore.setState({ pending: null });
   useTranscriptionStore.getState().clearSeekRequest();
+  usePdfNavStore.getState().clearPageRequest();
 });
 
 describe("slugify", () => {
@@ -89,6 +91,14 @@ describe("parseRef", () => {
     expect(parseRef("adrianlm://open?path=lec.mp4#t=soon")?.anchor).toBeNull();
   });
 
+  it("reads a page anchor (R7)", () => {
+    expect(parseRef("adrianlm://open?path=books/BDA3.pdf#page=40")).toEqual({ path: "books/BDA3.pdf", anchor: { kind: "page", page: 40 } });
+    expect(parseRef("adrianlm://open?path=a.pdf#page=0")?.anchor).toBeNull();
+    expect(parseRef("adrianlm://open?path=a.pdf#page=x")?.anchor).toEqual({ kind: "heading", slug: "pagex" });
+    expect(parseRef(refHref("a b.pdf", { kind: "page", page: 7 }))).toEqual({ path: "a b.pdf", anchor: { kind: "page", page: 7 } });
+    expect(refHref("a.pdf", { kind: "page", page: 7 })).toBe("adrianlm://open?path=a.pdf#page=7");
+  });
+
   it("has no anchor without a fragment", () => {
     expect(parseRef("adrianlm://open?path=a.md")).toEqual({ path: "a.md", anchor: null });
   });
@@ -119,6 +129,11 @@ describe("linkBareRefs", () => {
     expect(linkBareRefs("[adrianlm://open?path=w/n.md#matrix-rank]")).toBe("[matrix-rank](adrianlm://open?path=w/n.md#matrix-rank)");
     expect(linkBareRefs("[adrianlm://open?path=w/n.md]")).toBe("[n.md](adrianlm://open?path=w/n.md)");
     expect(linkBareRefs("[adrianlm://open?path=l.mp4#t=4000]")).toBe("[1:06:40](adrianlm://open?path=l.mp4#t=4000)");
+    expect(linkBareRefs("adrianlm://open?path=b.pdf#page=12")).toBe("[p. 12](adrianlm://open?path=b.pdf#page=12)");
+    // Label and URL inside one pair of brackets (gemma4:e4b, R7 live check).
+    const pdf = "adrianlm://open?path=S%20C/books/stan.pdf#page=126";
+    expect(linkBareRefs(`Marginalize. [S C/books/stan.pdf (${pdf})]\n`)).toBe(`Marginalize. [S C/books/stan.pdf](${pdf})\n`);
+    expect(linkBareRefs(`[p. 5 (${pdf})](${pdf})`)).toBe(`[p. 5 (${pdf})](${pdf})`);
     const kept = `[Rank](${u}) <${u}> \`${u}\` [${u}](${u})`;
     expect(linkBareRefs(kept)).toBe(kept);
   });
@@ -188,6 +203,13 @@ describe("openReference", () => {
     openReference("/w/v.mp4", { kind: "time", seconds: 90 });
     expect(routed).toEqual(["/w/v.mp4"]);
     expect(useTranscriptionStore.getState().seekRequest).toEqual({ filePath: "/w/v.mp4", time: 90 });
+  });
+
+  it("opens a PDF and asks the reader for the page (R7)", () => {
+    expect(openReference("/w/books/BDA3.pdf", { kind: "page", page: 40 })).toBe(true);
+    expect(routed).toEqual(["/w/books/BDA3.pdf"]);
+    expect(usePdfNavStore.getState().pageRequest).toEqual({ path: "/w/books/BDA3.pdf", page: 40 });
+    expect(useReferenceStore.getState().pending).toBeNull();
   });
 
   it("refuses files no tab can show", () => {

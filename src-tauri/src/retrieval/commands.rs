@@ -263,7 +263,7 @@ pub async fn index_update(
     let all_jobs = jobs.0.clone();
     tauri::async_runtime::spawn(async move {
         let _guard = JobGuard { jobs: all_jobs, course: course.clone() };
-        let job = Job { ws: &ws, course, marker, target, rebuild, cancel: token };
+        let job = Job { ws: &ws, course, marker, target, rebuild, cancel: token, pdf: crate::pdf::PdfText::for_app() };
         let mut embedder = HttpEmbedder { client, provider: provider.as_ref(), model, dimensions };
         let paused = move || local && transcribing.lock().map(|m| !m.is_empty()).unwrap_or(false);
         let emitter = app.clone();
@@ -327,12 +327,14 @@ pub struct SearchHit {
     /// Workspace-relative, as cited in L8 links (the media file for transcripts).
     pub path: String,
     pub kind: ChunkKind,
-    /// L8 fragment: heading slug or `t=<seconds>`.
+    /// L8 fragment: heading slug, `t=<seconds>` or `page=<n>`.
     pub anchor: Option<String>,
     pub heading_path: Vec<String>,
     pub start: Option<f64>,
     pub end: Option<f64>,
     pub speakers: Vec<String>,
+    /// PDFs: first and last page.
+    pub pages: Option<(u32, u32)>,
     pub text: String,
     pub tokens: usize,
     pub score: f64,
@@ -496,6 +498,7 @@ pub async fn search_course(
                 start: ch.start,
                 end: ch.end,
                 speakers: ch.speakers.clone(),
+                pages: ch.pages,
                 text: ch.text.clone(),
                 tokens: ch.tokens,
                 score: h.score,
@@ -575,7 +578,8 @@ pub struct Retrieval {
 /// Smallest useful passage budget; with less room nothing is searched.
 const MIN_PASSAGE_BUDGET: usize = 200;
 
-/// "week3/notes.md › Week 3 › Rank" or "week6/lecture.mp4 · 10:00–14:00".
+/// "week3/notes.md › Week 3 › Rank", "week6/lecture.mp4 · 10:00–14:00" or
+/// "books/bda3.pdf · p. 40–41".
 pub fn passage_label(h: &SearchHit) -> String {
     match h.kind {
         ChunkKind::Note if h.heading_path.is_empty() => h.path.clone(),
@@ -584,6 +588,10 @@ pub fn passage_label(h: &SearchHit) -> String {
             let t = |s: Option<f64>| crate::llm::context::format_timestamp(s.unwrap_or(0.0)).trim_matches(['[', ']']).to_string();
             format!("{} · {}–{}", h.path, t(h.start), t(h.end))
         }
+        ChunkKind::Pdf => match super::chunk::page_label(h.pages) {
+            Some(p) => format!("{} · {p}", h.path),
+            None => h.path.clone(),
+        },
     }
 }
 
@@ -633,6 +641,7 @@ pub async fn retrieve_for_chat(
             kind: match h.kind {
                 ChunkKind::Note => "note",
                 ChunkKind::Transcript => "transcript",
+                ChunkKind::Pdf => "pdf",
             },
             label: passage_label(h),
             path: h.path.clone(),

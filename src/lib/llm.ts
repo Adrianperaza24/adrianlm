@@ -118,10 +118,10 @@ export interface ContextReport {
 export interface RetrievedPassage {
   /** Workspace-relative (the media file for transcripts). */
   path: string;
-  kind: "note" | "transcript";
-  /** L8 fragment: heading slug or `t=<seconds>`. */
+  kind: "note" | "transcript" | "pdf";
+  /** L8 fragment: heading slug, `t=<seconds>` or `page=<n>`. */
   anchor: string | null;
-  /** "week3/notes.md › Week 3 › Rank" or "week6/lecture.mp4 · 10:00–14:00". */
+  /** "week3/notes.md › Week 3 › Rank", "week6/lecture.mp4 · 10:00–14:00" or "books/bda3.pdf · p. 40". */
   label: string;
   /** Transcript range in seconds. */
   start: number | null;

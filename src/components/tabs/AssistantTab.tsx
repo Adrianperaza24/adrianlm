@@ -106,7 +106,7 @@ function RetrievedRow({ r }: { r: StoredRetrieval }) {
         {r.passages.length === 0 && r.mode !== "none" && <span>Nothing in the course matched the question.</span>}
         {r.passages.map((p, i) => (
           <span key={`${p.path}#${p.anchor ?? ""}#${i}`} className="truncate" title={p.label}>
-            <span className="mr-1 text-[10px] uppercase tracking-wide">{p.kind === "transcript" ? "▶" : "¶"}</span>
+            <span className="mr-1 text-[10px] uppercase tracking-wide">{p.kind === "transcript" ? "▶" : p.kind === "pdf" ? "▤" : "¶"}</span>
             <RefLink parsed={passageRef(p)}>{p.label}</RefLink>
           </span>
         ))}

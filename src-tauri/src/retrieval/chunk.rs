@@ -15,6 +15,11 @@
 //! most [`MAX_WINDOW_SECS`], overlapping by one segment. Each chunk keeps
 //! start/end seconds and its speakers; the anchor is `t=<floor(start)>`.
 //!
+//! **PDFs** (R7): the text of each page. Consecutive short pages are joined
+//! up to [`TARGET_TOKENS`] (slides); a long page is cut like a note section.
+//! A chunk never starts mid-page except inside one long page, so the anchor
+//! `page=<first page>` opens the page where the passage starts.
+//!
 //! Tokens are estimated as in L4 (chars / 3, pessimistic).
 
 use std::ops::Range;
@@ -38,6 +43,7 @@ const CHARS_PER_TOKEN: usize = 3;
 pub enum ChunkKind {
     Note,
     Transcript,
+    Pdf,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -67,16 +73,25 @@ pub struct Chunk {
     pub end: Option<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub speakers: Vec<String>,
+    /// PDFs: 1-based first and last page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pages: Option<(u32, u32)>,
 }
 
 impl Chunk {
     /// URL fragment for an `adrianlm://open?path=…#…` link (L8): the heading
-    /// slug, or `t=<seconds>`.
+    /// slug, `t=<seconds>`, or `page=<n>`.
     pub fn anchor(&self) -> Option<String> {
         match self.kind {
             ChunkKind::Note => self.slug.clone(),
             ChunkKind::Transcript => self.start.map(|s| format!("t={}", s.max(0.0).floor() as u64)),
+            ChunkKind::Pdf => self.pages.map(|(a, _)| format!("page={a}")),
         }
+    }
+
+    /// "p. 3" or "p. 3–5" (PDFs).
+    pub fn page_label(&self) -> Option<String> {
+        page_label(self.pages)
     }
 
     /// Text sent to the embedder: a short header (file name plus heading path
@@ -85,7 +100,7 @@ impl Chunk {
     /// short segments the times would be a large share of the text).
     pub fn embed_text(&self, file_name: &str) -> String {
         let body = match self.kind {
-            ChunkKind::Note => self.text.clone(),
+            ChunkKind::Note | ChunkKind::Pdf => self.text.clone(),
             ChunkKind::Transcript => self
                 .text
                 .lines()
@@ -103,6 +118,10 @@ impl Chunk {
                 let t = |s: Option<f64>| format_timestamp(s.unwrap_or(0.0)).trim_matches(['[', ']']).to_string();
                 format!("{file_name} · {}–{}", t(self.start), t(self.end))
             }
+            ChunkKind::Pdf => match self.page_label() {
+                Some(p) => format!("{file_name} · {p}"),
+                None => file_name.to_string(),
+            },
         };
         format!("{header}\n\n{body}")
     }
@@ -500,9 +519,108 @@ pub fn chunk_note(source: &str) -> Vec<Chunk> {
                 start: None,
                 end: None,
                 speakers: Vec::new(),
+                pages: None,
             });
         }
     }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// PDFs
+// ---------------------------------------------------------------------------
+
+/// "p. 3" or "p. 3–5".
+pub fn page_label(pages: Option<(u32, u32)>) -> Option<String> {
+    pages.map(|(a, b)| if a == b { format!("p. {a}") } else { format!("p. {a}–{b}") })
+}
+
+/// A page's extracted text, tidied: ligatures spelled out, control
+/// characters dropped, line ends trimmed, at most one blank line in a row.
+pub fn clean_page(text: &str) -> String {
+    let mut s = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            'ﬀ' => s.push_str("ff"),
+            'ﬁ' => s.push_str("fi"),
+            'ﬂ' => s.push_str("fl"),
+            'ﬃ' => s.push_str("ffi"),
+            'ﬄ' => s.push_str("ffl"),
+            'ﬅ' | 'ﬆ' => s.push_str("st"),
+            '\r' => s.push('\n'),
+            '\u{a0}' => s.push(' '),
+            c if c.is_control() && c != '\n' && c != '\t' => {}
+            c => s.push(c),
+        }
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut blank = 0;
+    for line in s.split('\n') {
+        let line = line.trim_end();
+        if line.trim().is_empty() {
+            blank += 1;
+            continue;
+        }
+        if !out.is_empty() {
+            out.push_str(if blank > 0 { "\n\n" } else { "\n" });
+        }
+        blank = 0;
+        out.push_str(line);
+    }
+    out
+}
+
+fn pdf_chunk(text: &str, first: u32, last: u32) -> Chunk {
+    Chunk {
+        kind: ChunkKind::Pdf,
+        text: text.to_string(),
+        tokens: estimate_tokens(text),
+        heading_path: Vec::new(),
+        slug: None,
+        lines: None,
+        start: None,
+        end: None,
+        speakers: Vec::new(),
+        pages: Some((first, last)),
+    }
+}
+
+/// Pages (in order, page 1 first) → chunks. Pages without text are skipped.
+pub fn chunk_pdf(pages: &[String]) -> Vec<Chunk> {
+    let max_chars = TARGET_TOKENS * CHARS_PER_TOKEN;
+    let mut out = Vec::new();
+    // Short pages waiting to be joined: (page, text).
+    let mut group: Vec<(u32, String)> = Vec::new();
+    let mut group_chars = 0;
+    let flush = |group: &mut Vec<(u32, String)>, group_chars: &mut usize, out: &mut Vec<Chunk>| {
+        if let (Some((first, _)), Some((last, _))) = (group.first(), group.last()) {
+            let text = group.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>().join("\n\n");
+            out.push(pdf_chunk(&text, *first, *last));
+        }
+        group.clear();
+        *group_chars = 0;
+    };
+    for (i, raw) in pages.iter().enumerate() {
+        let n = i as u32 + 1;
+        let text = clean_page(raw);
+        if text.is_empty() {
+            continue;
+        }
+        let chars = text.chars().count();
+        if chars > max_chars {
+            flush(&mut group, &mut group_chars, &mut out);
+            for w in windows(&text, max_chars, OVERLAP_TOKENS * CHARS_PER_TOKEN) {
+                out.push(pdf_chunk(&text[w.range], n, n));
+            }
+            continue;
+        }
+        if group_chars + chars + 2 > max_chars {
+            flush(&mut group, &mut group_chars, &mut out);
+        }
+        group_chars += chars + 2;
+        group.push((n, text));
+    }
+    flush(&mut group, &mut group_chars, &mut out);
     out
 }
 
@@ -681,6 +799,7 @@ pub fn chunk_transcript(data: &serde_json::Value) -> Result<Vec<Chunk>, String> 
             start: Some(window[0].start),
             end: Some(window.iter().map(|l| l.end).fold(window[0].end, f64::max)),
             speakers,
+            pages: None,
         });
         if j >= lines.len() {
             break;

@@ -14,6 +14,9 @@ mod retrieval;
 mod transcript;
 mod workspace;
 
+/// `main.rs` runs the PDF text child process (R7) before the app starts.
+pub use pdf::{extract_main as pdf_extract_main, EXTRACT_ARG as PDF_EXTRACT_ARG};
+
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_fs::init())

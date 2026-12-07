@@ -103,7 +103,7 @@ pub struct StoredRetrieval {
 pub struct StoredPassage {
     /// Workspace-relative.
     pub path: String,
-    /// `note` or `transcript`.
+    /// `note`, `transcript` or `pdf`.
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anchor: Option<String>,
