@@ -890,19 +890,47 @@ pub fn create_excalidraw_asset(ws: Ws<'_>, md_path: String, name: String) -> Res
 #[tauri::command]
 pub fn create_file(ws: Ws<'_>, path: String, content: String) -> Result<(), String> {
     let p = ws.resolve_in_root(&path, PathMode::New)?;
+    create_new_file(&p, &content)
+}
+
+fn display_name(p: &Path) -> String {
+    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path_string(p))
+}
+
+/// Creates `p` (and missing parent folders) with `content`. Refuses when
+/// anything already exists at `p`: New File must never truncate a file.
+/// `create_new` makes the check and the creation one atomic step.
+fn create_new_file(p: &Path, content: &str) -> Result<(), String> {
+    use std::io::Write;
     if let Some(parent) = p.parent() {
         std::fs::create_dir_all(parent)
-            .map_err(|e| format!("create_file: cannot create parent directory: {}", e))?;
+            .map_err(|e| format!("Cannot create parent folder of \"{}\": {}", display_name(p), e))?;
     }
-    std::fs::write(&p, content)
-        .map_err(|e| format!("create_file: cannot write file \"{}\": {}", path, e))
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(p)
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::AlreadyExists => format!("\"{}\" already exists", display_name(p)),
+            _ => format!("Cannot create \"{}\": {}", display_name(p), e),
+        })?;
+    file.write_all(content.as_bytes())
+        .map_err(|e| format!("Cannot write \"{}\": {}", display_name(p), e))
+}
+
+/// Creates folder `p` (and missing parents). Refuses when anything already
+/// exists at `p`, so the user learns the name is taken.
+fn create_new_folder(p: &Path) -> Result<(), String> {
+    if std::fs::symlink_metadata(p).is_ok() {
+        return Err(format!("\"{}\" already exists", display_name(p)));
+    }
+    std::fs::create_dir_all(p).map_err(|e| format!("Cannot create folder \"{}\": {}", display_name(p), e))
 }
 
 #[tauri::command]
 pub fn create_folder(ws: Ws<'_>, path: String) -> Result<(), String> {
     let p = ws.resolve_in_root(&path, PathMode::New)?;
-    std::fs::create_dir_all(&p)
-        .map_err(|e| format!("create_folder: cannot create folder \"{}\": {}", path, e))
+    create_new_folder(&p)
 }
 
 /// Deletes the entry itself; a symlink is removed, never its target.
@@ -1211,4 +1239,58 @@ fn copy_template_file(
         std::fs::copy(src_path, dest_path).map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod create_tests {
+    use super::{create_new_file, create_new_folder};
+    use std::fs;
+    use tempfile::TempDir;
+
+    #[test]
+    fn new_file_written_with_missing_parents() {
+        let tmp = TempDir::new().unwrap();
+        let p = tmp.path().join("Week 1/notes.md");
+        create_new_file(&p, "# Notes").unwrap();
+        assert_eq!(fs::read_to_string(&p).unwrap(), "# Notes");
+    }
+
+    #[test]
+    fn existing_file_is_never_overwritten() {
+        let tmp = TempDir::new().unwrap();
+        let p = tmp.path().join("notes.md");
+        fs::write(&p, "precious").unwrap();
+
+        let err = create_new_file(&p, "").unwrap_err();
+        assert_eq!(err, "\"notes.md\" already exists");
+        assert_eq!(fs::read_to_string(&p).unwrap(), "precious");
+    }
+
+    #[test]
+    fn existing_folder_or_link_blocks_new_file() {
+        let tmp = TempDir::new().unwrap();
+        fs::create_dir(tmp.path().join("dir.md")).unwrap();
+        assert!(create_new_file(&tmp.path().join("dir.md"), "").is_err());
+
+        let target = tmp.path().join("target.md");
+        fs::write(&target, "keep").unwrap();
+        std::os::unix::fs::symlink(&target, tmp.path().join("link.md")).unwrap();
+        assert!(create_new_file(&tmp.path().join("link.md"), "x").is_err());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+    }
+
+    #[test]
+    fn new_folder_created_and_existing_refused() {
+        let tmp = TempDir::new().unwrap();
+        let p = tmp.path().join("Course/Week 1");
+        create_new_folder(&p).unwrap();
+        assert!(p.is_dir());
+
+        fs::write(p.join("a.md"), "x").unwrap();
+        assert_eq!(create_new_folder(&p).unwrap_err(), "\"Week 1\" already exists");
+        assert!(p.join("a.md").exists());
+
+        fs::write(tmp.path().join("file"), "x").unwrap();
+        assert!(create_new_folder(&tmp.path().join("file")).is_err());
+    }
 }
