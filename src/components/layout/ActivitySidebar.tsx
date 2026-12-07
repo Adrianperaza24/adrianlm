@@ -1,10 +1,13 @@
 import { useResizable } from "../../hooks/useResizable";
 import { useSettingsStore } from "../../store/settingsStore";
+import { useActivityViewStore } from "../../store/activityViewStore";
 import { FilePanel } from "./FilePanel";
+import { SearchPanel } from "./SearchPanel";
 
 export function ActivitySidebar() {
   const { settings, updateSettings } = useSettingsStore();
   const { activityBarPosition: position, activityPanelOpen, activityPanelWidth } = settings;
+  const view = useActivityViewStore((s) => s.view);
 
   const { size: width, handleMouseDown } = useResizable({
     initial: activityPanelWidth,
@@ -36,8 +39,12 @@ export function ActivitySidebar() {
         style={handleStyle}
         onMouseDown={handleMouseDown}
       />
-      <div className="h-full w-full overflow-hidden">
+      {/* Both panels stay mounted so the explorer keeps its expanded folders. */}
+      <div className={`h-full w-full overflow-hidden ${view === "files" ? "" : "hidden"}`}>
         <FilePanel />
+      </div>
+      <div className={`h-full w-full overflow-hidden ${view === "search" ? "" : "hidden"}`}>
+        <SearchPanel visible={view === "search"} />
       </div>
     </div>
   );

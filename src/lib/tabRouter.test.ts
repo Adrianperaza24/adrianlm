@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import { DockLocation, IJsonModel, Model, TabNode, TabSetNode } from "flexlayout-react";
 import { useLayoutStore } from "../store/layoutStore";
 import {
+  canRoute,
   handleFileDeleted,
   handleFileRenamed,
   healTabsetPanelTypes,
@@ -154,6 +155,24 @@ describe("routeFile", () => {
   it("does nothing without a layout model", () => {
     useModel(null);
     expect(() => routeFile("/w/notes.md")).not.toThrow();
+  });
+});
+
+// ── canRoute ──────────────────────────────────────────────────────────────
+
+describe("canRoute", () => {
+  it.each([
+    ["/w/a.md", true],
+    ["notes/Lecture.MP4", true],
+    ["talk.m4a", true],
+    ["board.excalidraw", true],
+    ["data.csv", false],
+    [".gitignore", false],
+    ["Makefile", false],
+    ["v1.0/README", false],
+    ["", false],
+  ])("%j → %s", (path, want) => {
+    expect(canRoute(path)).toBe(want);
   });
 });
 

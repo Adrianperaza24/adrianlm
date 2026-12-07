@@ -76,6 +76,11 @@ function findTabsetByPanelType(model: Model, panelType: PanelType): TabSetNode |
   return found;
 }
 
+/** True when `routeFile` can open this path (known extension). */
+export function canRoute(filePath: string): boolean {
+  return getExtension(filePath) in EXTENSION_ROUTES;
+}
+
 // Entry point: routes a file path to the correct tab in the correct panel.
 export function routeFile(filePath: string): void {
   const model = useLayoutStore.getState().model;

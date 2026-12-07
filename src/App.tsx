@@ -7,6 +7,7 @@ import { useLayoutStore } from "./store/layoutStore";
 import { useSettingsStore } from "./store/settingsStore";
 import { useFileSystemStore } from "./store/fileSystemStore";
 import { useFloatingPanelStore } from "./store/floatingPanelStore";
+import { useActivityViewStore } from "./store/activityViewStore";
 import { registerCommand, executeCommand } from "./commands/commandRegistry";
 import { useCommands } from "./hooks/useCommands";
 import { LayoutEngine } from "./components/layout/LayoutEngine";
@@ -80,6 +81,13 @@ function registerCommandHandlers() {
 
   registerCommand("layout.toggleActivity", () => {
     useLayoutStore.getState().toggleActivityPanel();
+  });
+
+  // Filename search (M2): open the activity panel on Search and focus the input.
+  registerCommand("search.files", () => {
+    const { settings, updateSettings } = useSettingsStore.getState();
+    if (!settings.activityPanelOpen) updateSettings({ activityPanelOpen: true });
+    useActivityViewStore.getState().focusSearch();
   });
 
   registerCommand("layout.resetLayout", () => {
