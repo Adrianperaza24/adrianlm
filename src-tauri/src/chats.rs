@@ -29,6 +29,9 @@ const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
 const MAX_APPEND_MESSAGES: usize = 200;
 const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_ATTACHMENTS: usize = 32;
+/// Retrieved passages kept per message (search returns at most 32).
+const MAX_PASSAGES: usize = 32;
+const MAX_PASSAGE_TEXT: usize = 4096;
 
 /// Where a chat lives.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,6 +80,39 @@ pub struct StoredMessage {
     /// Transcript summary: the media file its timestamps refer to (L8).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    /// Passages "Search course" put into the prompt (R5), without their text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retrieved: Option<StoredRetrieval>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredRetrieval {
+    /// `hybrid`, `keyword` or `none`.
+    pub mode: String,
+    #[serde(default)]
+    pub tokens: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+    #[serde(default)]
+    pub passages: Vec<StoredPassage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredPassage {
+    /// Workspace-relative.
+    pub path: String,
+    /// `note` or `transcript`.
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<String>,
+    pub label: String,
+    /// Transcript range in seconds (links bare timestamps in the reply).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -94,6 +130,9 @@ pub struct Chat {
     pub model: Option<String>,
     #[serde(default)]
     pub attachments: Vec<ContextRef>,
+    /// "Search course" was on (R5).
+    #[serde(default)]
+    pub search_course: bool,
     pub messages: Vec<StoredMessage>,
 }
 
@@ -122,6 +161,8 @@ pub struct ChatMeta {
     pub model: Option<String>,
     #[serde(default)]
     pub attachments: Vec<ContextRef>,
+    #[serde(default)]
+    pub search_course: bool,
 }
 
 /// Managed state: the global chats folder and the write lock.
@@ -163,6 +204,11 @@ fn validate_messages(messages: &[StoredMessage]) -> Result<(), String> {
         validate_id(&m.id).map_err(|_| "Invalid message id".to_string())?;
         if m.content.len() + m.reasoning.len() > MAX_MESSAGE_BYTES {
             return Err("A message is too large to save".into());
+        }
+        if m.retrieved.as_ref().is_some_and(|r| {
+            r.passages.len() > MAX_PASSAGES || r.passages.iter().any(|p| p.path.len() + p.label.len() > MAX_PASSAGE_TEXT)
+        }) {
+            return Err("Too many retrieved passages to save".into());
         }
     }
     Ok(())
@@ -300,6 +346,7 @@ impl ChatStore {
                 provider_id: None,
                 model: None,
                 attachments: Vec::new(),
+                search_course: false,
                 messages: Vec::new(),
             }
         };
@@ -312,6 +359,7 @@ impl ChatStore {
         chat.provider_id = meta.provider_id;
         chat.model = meta.model;
         chat.attachments = meta.attachments;
+        chat.search_course = meta.search_course;
         chat.updated_at = now;
         Self::write(&path, &chat)?;
         Ok(ChatSummary {
@@ -418,11 +466,12 @@ mod tests {
             usage: None,
             parts: None,
             source: None,
+            retrieved: None,
         }
     }
 
     fn meta() -> ChatMeta {
-        ChatMeta { title: None, provider_id: Some("ollama".into()), model: Some("gemma4:e4b".into()), attachments: vec![] }
+        ChatMeta { title: None, provider_id: Some("ollama".into()), model: Some("gemma4:e4b".into()), attachments: vec![], search_course: false }
     }
 
     #[test]
@@ -452,6 +501,23 @@ mod tests {
         assert_eq!(chat.messages.len(), 3);
         assert_eq!(chat.messages[1], m2);
         assert_eq!(chat.model.as_deref(), Some("gemma4:e4b"));
+
+        // "Search course" (R5): the toggle and each reply's passages (no text) are kept.
+        let mut m4 = msg("m4", StoredRole::Assistant, "See [SVD](adrianlm://open?path=course-a/w.md#svd).");
+        m4.retrieved = Some(StoredRetrieval {
+            mode: "hybrid".into(),
+            tokens: 120,
+            warning: None,
+            passages: vec![StoredPassage { path: "course-a/w.md".into(), kind: "note".into(), anchor: Some("svd".into()), label: "course-a/w.md › SVD".into(), start: None, end: None }],
+        });
+        store.append(&ws, &scope, "chat-1", ChatMeta { search_course: true, ..meta() }, vec![m4.clone()]).unwrap();
+        let chat = fresh.load(&ws, &scope, "chat-1").unwrap();
+        assert!(chat.search_course);
+        assert_eq!(chat.messages[3], m4);
+        let json = fs::read_to_string(root.join("course-a/.adrianlm/chats/chat-1.json")).unwrap();
+        assert!(json.contains("\"searchCourse\": true") && json.contains("\"retrieved\""));
+        m4.retrieved.as_mut().unwrap().passages = vec![m4.retrieved.as_ref().unwrap().passages[0].clone(); 33];
+        assert!(store.append(&ws, &scope, "chat-1", meta(), vec![m4]).is_err());
 
         // Another course does not see it.
         fs::create_dir_all(root.join("course-b/.adrianlm")).unwrap();

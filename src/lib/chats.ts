@@ -19,6 +19,15 @@ export interface StoredMessage {
   usage?: Usage | null;
   parts?: number;
   source?: string;
+  /** Passages "Search course" used (R5), without their text. */
+  retrieved?: StoredRetrieval;
+}
+
+export interface StoredRetrieval {
+  mode: "hybrid" | "keyword" | "none";
+  tokens: number;
+  warning?: string;
+  passages: { path: string; kind: "note" | "transcript"; anchor?: string; label: string; start?: number; end?: number }[];
 }
 
 export interface Chat {
@@ -30,6 +39,8 @@ export interface Chat {
   providerId: string | null;
   model: string | null;
   attachments: ContextRef[];
+  /** "Search course" was on (R5). Missing in older chats. */
+  searchCourse?: boolean;
   messages: StoredMessage[];
 }
 
@@ -47,6 +58,7 @@ export interface ChatMeta {
   providerId: string | null;
   model: string | null;
   attachments: ContextRef[];
+  searchCourse: boolean;
 }
 
 export function newChatId(): string {

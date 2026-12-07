@@ -8,9 +8,11 @@ import {
   type ChatMessage,
   type ContextRef,
   type ContextReport,
+  type Retrieval,
   type SummaryProgress,
   type Usage,
 } from "../lib/llm";
+import { AUTO_UPDATE_MAX_FILES, canAutoUpdate, pendingFiles, useCourseIndexStore } from "./courseIndexStore";
 import { useLlmProviderStore } from "./llmProviderStore";
 import {
   appendChat,
@@ -20,6 +22,7 @@ import {
   sameScope,
   type ChatScope,
   type StoredMessage,
+  type StoredRetrieval,
 } from "../lib/chats";
 
 /**
@@ -48,6 +51,10 @@ export interface ChatMsg {
   parts?: number;
   /** Summary (L8): the media file its [mm:ss] timestamps link to. */
   source?: string;
+  /** "Search course" (R5): the passages put into the prompt. */
+  retrieved?: StoredRetrieval;
+  /** What happens before the reply starts (e.g. updating the course index). */
+  note?: string | null;
 }
 
 export interface Conversation {
@@ -70,6 +77,8 @@ export interface Conversation {
   title: string | null;
   /** Messages already written (the rest are saved after the next turn). */
   savedCount: number;
+  /** Search the course index for each question (R5); course chats only. */
+  searchCourse: boolean;
 }
 
 /** Same source (selections: same text from the same file). */
@@ -138,7 +147,30 @@ function emptyConversation(): Conversation {
     chatId: null,
     title: null,
     savedCount: 0,
+    searchCourse: false,
   };
+}
+
+/** The part of a retrieval report kept with the reply (and saved). */
+export function toStoredRetrieval(r: Retrieval): StoredRetrieval {
+  return {
+    mode: r.mode,
+    tokens: r.tokens,
+    ...(r.warning ? { warning: r.warning } : {}),
+    passages: r.passages.map((p) => ({
+      path: p.path,
+      kind: p.kind,
+      label: p.label,
+      ...(p.anchor ? { anchor: p.anchor } : {}),
+      ...(p.start != null ? { start: p.start } : {}),
+      ...(p.end != null ? { end: p.end } : {}),
+    })),
+  };
+}
+
+/** The course "Search course" searches, or null when it is off or the chat is global. */
+export function searchedCourse(c: Pick<Conversation, "searchCourse" | "scope">): string | null {
+  return c.searchCourse && c.scope?.kind === "course" ? c.scope.path : null;
 }
 
 function toStored(m: ChatMsg): StoredMessage {
@@ -153,6 +185,7 @@ function toStored(m: ChatMsg): StoredMessage {
     ...(m.usage ? { usage: m.usage } : {}),
     ...(m.parts ? { parts: m.parts } : {}),
     ...(m.source ? { source: m.source } : {}),
+    ...(m.retrieved ? { retrieved: m.retrieved } : {}),
   };
 }
 
@@ -168,6 +201,7 @@ function fromStored(m: StoredMessage): ChatMsg {
     ...(m.usage ? { usage: m.usage } : {}),
     ...(m.parts ? { parts: m.parts } : {}),
     ...(m.source ? { source: m.source } : {}),
+    ...(m.retrieved ? { retrieved: m.retrieved } : {}),
   };
 }
 
@@ -179,6 +213,8 @@ interface AssistantStore {
   setModel: (key: string, model: string) => void;
   attach: (key: string, ref: ContextRef) => void;
   detach: (key: string, index: number) => void;
+  /** Turn "Search course" on or off (R5). */
+  setSearchCourse: (key: string, on: boolean) => void;
   send: (key: string, text: string) => void;
   /** Summarize a media file's transcript into this conversation (L5). */
   summarize: (key: string, mediaPath: string) => void;
@@ -251,17 +287,61 @@ export const useAssistantStore = create<AssistantStore>((set, get) => {
     h.done
       .then((outcome) => {
         flush(key, replyId);
-        patchMsg(key, replyId, () => ({ status: outcome.cancelled ? "cancelled" : "done", usage: outcome.usage, progress: null }));
+        patchMsg(key, replyId, () => ({ status: outcome.cancelled ? "cancelled" : "done", usage: outcome.usage, progress: null, note: null }));
       })
       .catch((e: unknown) => {
         flush(key, replyId);
-        patchMsg(key, replyId, () => ({ status: "error", error: e instanceof Error ? e.message : String(e), progress: null }));
+        patchMsg(key, replyId, () => ({ status: "error", error: e instanceof Error ? e.message : String(e), progress: null, note: null }));
       })
       .finally(() => {
         cancels.delete(key);
         patch(key, (cur) => (cur.requestId === h.requestId ? { requestId: null } : {}));
         void get().persist(key);
       });
+  };
+
+  /**
+   * Before a "Search course" question: bring the index up to date when only
+   * a few files changed (scope R-D3). Stop works meanwhile. Returns false
+   * when the user stopped.
+   */
+  const prepareIndex = async (key: string, replyId: string, course: string): Promise<boolean> => {
+    const prep = `prep-${replyId}`;
+    const idx = useCourseIndexStore.getState();
+    let stopped = false;
+    let updating = false;
+    cancels.set(key, async () => {
+      stopped = true;
+      if (updating) await idx.cancel(course).catch(() => {});
+      return true;
+    });
+    patch(key, () => ({ requestId: prep }));
+    patchMsg(key, replyId, () => ({ note: "Checking the course index…" }));
+    try {
+      const status = await idx.refresh(course);
+      const n = pendingFiles(status);
+      if (!stopped && canAutoUpdate(status)) {
+        patchMsg(key, replyId, () => ({ note: `Updating the course index (${n} ${n === 1 ? "file" : "files"} changed)…` }));
+        updating = true;
+        await idx.start(course).catch((e: unknown) => {
+          patch(key, () => ({ warning: `The course index was not updated: ${e instanceof Error ? e.message : String(e)}` }));
+        });
+        updating = false;
+      } else if (status.exists && !status.stale && !status.running && n > AUTO_UPDATE_MAX_FILES) {
+        patch(key, () => ({ warning: `${n} files changed since the course was indexed; Update the index to search them.` }));
+      }
+    } catch {
+      // Status unavailable: llm_chat reports the problem.
+    }
+    if (cancels.has(key)) cancels.delete(key);
+    patch(key, (cur) => (cur.requestId === prep ? { requestId: null } : {}));
+    if (stopped) {
+      patchMsg(key, replyId, () => ({ status: "cancelled", note: null }));
+      void get().persist(key);
+      return false;
+    }
+    patchMsg(key, replyId, () => ({ note: "Searching the course…" }));
+    return true;
   };
 
   return {
@@ -284,24 +364,38 @@ export const useAssistantStore = create<AssistantStore>((set, get) => {
 
     detach: (key, index) => patch(key, (c) => ({ attachments: c.attachments.filter((_, i) => i !== index) })),
 
+    setSearchCourse: (key, on) => patch(key, () => ({ searchCourse: on })),
+
     send: (key, text) => {
       const c = get().conversations[key];
       const body = text.trim();
       if (!c || !body || c.requestId) return;
       const reply = begin(key, c, body);
       if (!reply) return;
-      const h = streamChat({
-        providerId: c.providerId!,
-        model: c.model ?? undefined,
-        // The new user message; the empty reply is left out.
-        messages: historyFor(get().conversations[key].messages),
-        contextRefs: c.attachments,
-        onDelta: (delta, channel) => queue(key, reply.id, delta, channel),
-      });
-      track(key, reply.id, h, (s) => {
-        patchMsg(key, reply.id, () => ({ model: s.model }));
-        patch(key, () => ({ lastContext: s.context, ...(s.warning ? { warning: s.warning } : {}) }));
-      });
+      const course = searchedCourse(c);
+      const go = () => {
+        const cur = get().conversations[key];
+        if (!cur?.messages.some((m) => m.id === reply.id)) return; // cleared meanwhile
+        const h = streamChat({
+          providerId: cur.providerId!,
+          model: cur.model ?? undefined,
+          // The new user message; the empty reply is left out.
+          messages: historyFor(cur.messages),
+          contextRefs: cur.attachments,
+          retrieval: course ? { path: course } : null,
+          onDelta: (delta, channel) => queue(key, reply.id, delta, channel),
+        });
+        track(key, reply.id, h, (s) => {
+          patchMsg(key, reply.id, () => ({
+            model: s.model,
+            note: null,
+            ...(s.retrieval ? { retrieved: toStoredRetrieval(s.retrieval) } : {}),
+          }));
+          patch(key, () => ({ lastContext: s.context, ...(s.warning ? { warning: s.warning } : {}) }));
+        });
+      };
+      if (!course) return go();
+      void prepareIndex(key, reply.id, course).then((ok) => ok && go());
     },
 
     summarize: (key, mediaPath) => {
@@ -349,7 +443,7 @@ export const useAssistantStore = create<AssistantStore>((set, get) => {
         const summary = await appendChat(
           scope,
           chatId,
-          { providerId: c.providerId, model: c.model, attachments: c.attachments },
+          { providerId: c.providerId, model: c.model, attachments: c.attachments, searchCourse: c.searchCourse },
           pending.map(toStored),
         );
         // Still the same chat (not cleared or switched meanwhile)?
@@ -377,6 +471,7 @@ export const useAssistantStore = create<AssistantStore>((set, get) => {
         messages,
         savedCount: messages.length,
         attachments: chat.attachments ?? [],
+        searchCourse: chat.searchCourse ?? false,
         lastContext: null,
         warning: null,
         ...(known ? { providerId: chat.providerId, model: chat.model } : {}),

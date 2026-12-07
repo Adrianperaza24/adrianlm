@@ -452,6 +452,73 @@ fn store_roundtrip_and_hash() {
     assert_eq!(store::load(tmp.path()).unwrap().unwrap().files.len(), 0);
 }
 
+/// R5: "Search course" in a chat. The question embedder is unreachable, so
+/// the search falls back to keywords (and says so).
+#[tokio::test]
+async fn retrieve_for_chat_builds_cited_passages() {
+    use super::commands::{retrieve_for_chat, RetrievalRequest, SearchCache};
+    use crate::llm::{config, embed_settings, registry::Registry, secrets::MemoryStore, LlmState};
+    use std::sync::Arc;
+
+    let (_tmp, root, ws) = test_workspace();
+    let c = root.join("LA");
+    write(&c.join("week3/decompositions.md"), "# Decompositions\n\n## SVD\n\nThe singular value decomposition factors any matrix.\n");
+    write(&c.join("week1/intro.md"), "# Intro\n\nVectors and matrices.\n");
+    write(&c.join("week6/lecture.mp4"), "");
+    write(&c.join("week6/lecture.transcription.json"), &transcript(3));
+    let c = fs::canonicalize(&c).unwrap();
+    run(&make_job(&ws, &c, target("m", None), false), &mut fake(8)).await;
+
+    let app = root.join("../llm");
+    fs::create_dir_all(&app).unwrap();
+    let mut providers = config::default_providers();
+    providers[0].base_url = "http://127.0.0.1:9".into();
+    let llm = LlmState::new(
+        Registry::new(app.clone(), providers, Arc::new(MemoryStore::default())),
+        embed_settings::EmbeddingStore::new(app, embed_settings::EmbeddingSettings { provider_id: "ollama".into(), model: "m".into(), dimensions: None, batch_size: 4 }),
+    );
+    let cache = SearchCache::default();
+    let req = RetrievalRequest { path: c.join("week1/intro.md").display().to_string(), k: None, budget: None };
+
+    let (block, r) = retrieve_for_chat(&llm, &ws, &cache, &req, "What is the SVD?", 10_000).await.unwrap();
+    let block = block.unwrap();
+    assert_eq!(r.mode, "keyword");
+    assert!(r.warning.as_deref().unwrap().contains("keywords only"));
+    assert_eq!(r.passages[0].label, "LA/week3/decompositions.md › Decompositions › SVD");
+    assert_eq!(r.passages[0].anchor.as_deref(), Some("svd"));
+    assert!(block.contains("course \"LA\""));
+    assert!(block.contains("path=\"LA/week3/decompositions.md\" cite=\"adrianlm://open?path=LA/week3/decompositions.md#svd\">"));
+    assert!(block.contains("singular value decomposition factors"));
+    assert_eq!(r.tokens, r.passages.iter().map(|p| p.tokens).sum::<usize>());
+
+    // Transcript passages cite the media file at their start.
+    let (block, r) = retrieve_for_chat(&llm, &ws, &cache, &req, "Bellman equation", 10_000).await.unwrap();
+    let p = &r.passages[0];
+    assert_eq!((p.kind, p.path.as_str(), p.anchor.as_deref()), (super::chunk::ChunkKind::Transcript, "LA/week6/lecture.mp4", Some("t=0")));
+    assert!(p.label.starts_with("LA/week6/lecture.mp4 · 00:00–"), "{}", p.label);
+    assert!(block.unwrap().contains("cite=\"adrianlm://open?path=LA/week6/lecture.mp4#t=0\""));
+
+    // A full context window: nothing is searched.
+    let (block, r) = retrieve_for_chat(&llm, &ws, &cache, &req, "What is the SVD?", 300).await.unwrap();
+    assert!(block.is_none() && r.mode == "none" && r.passages.is_empty() && r.warning.is_some());
+
+    // The budget caps the passages; a deleted file is dropped.
+    let small = RetrievalRequest { budget: Some(200), ..req.clone() };
+    let (_, r) = retrieve_for_chat(&llm, &ws, &cache, &small, "SVD matrices Bellman", 10_000).await.unwrap();
+    assert!(r.tokens <= 200 && r.budget == 200);
+    fs::remove_file(c.join("week3/decompositions.md")).unwrap();
+    let (block, r) = retrieve_for_chat(&llm, &ws, &cache, &req, "What is the SVD?", 10_000).await.unwrap();
+    assert!(r.passages.iter().all(|p| !p.path.ends_with("decompositions.md")));
+    assert!(!block.unwrap().contains("singular value"));
+
+    // A course without an index.
+    write(&root.join("Other/.adrianlm/x"), "");
+    write(&root.join("Other/a.md"), "# A\n");
+    let other = RetrievalRequest { path: root.join("Other/a.md").display().to_string(), k: None, budget: None };
+    let err = retrieve_for_chat(&llm, &ws, &cache, &other, "q", 10_000).await.unwrap_err();
+    assert_eq!(err.code, "no_index");
+}
+
 /// R3 live check against local Ollama, in a temp workspace (never in a real
 /// course): `LLM_TEST_EMBED_MODEL=qwen3-embedding:4b
 /// [INDEX_TEST_TRANSCRIPT=<lecture>.transcription.json] cargo test --lib
@@ -511,4 +578,174 @@ async fn live_ollama_index() {
     let again = make_job(&ws, &c, t, false).run(&mut embedder(), &|| false, &mut |_| {}).await.unwrap();
     println!("after one edit: {again:?}");
     assert_eq!((again.files_indexed, again.chunks_embedded), (1, 1));
+}
+
+/// R5 live check of the phase exit criterion on the local stack:
+/// `LIVE_COURSE=<course folder> LIVE_QUESTION=<question> LIVE_EXPECT=<part of
+/// the expected lecture's path> LLM_TEST_EMBED_MODEL=qwen3-embedding:4b
+/// LLM_TEST_CHAT_MODEL=gemma4:e4b cargo test --lib live_course_answer --
+/// --ignored --nocapture`. Copies the course's notes and transcripts (media
+/// files as empty placeholders) into a temp workspace (`LIVE_WORKDIR` keeps
+/// it between runs), indexes it, then asks the question the way `llm_chat`
+/// does with "Search course" on and checks the answer cites the lecture with
+/// a `#t=` link that resolves.
+#[tokio::test]
+#[ignore]
+async fn live_course_answer() {
+    use super::commands::{retrieve_for_chat, RetrievalRequest, SearchCache};
+    use crate::llm::{build_client, config, context, embed_settings, ollama::OllamaNative, registry::Registry, secrets::MemoryStore};
+    use crate::llm::{stream_chat, Channel, ChatMessage, ChatRequest, LlmState, Role};
+    use std::sync::Arc;
+
+    let env = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("set {k}"));
+    let (src, question, expect) = (PathBuf::from(env("LIVE_COURSE")), env("LIVE_QUESTION"), env("LIVE_EXPECT"));
+    let (embed_model, chat_model) = (env("LLM_TEST_EMBED_MODEL"), env("LLM_TEST_CHAT_MODEL"));
+
+    // Workspace: a temp dir, or LIVE_WORKDIR to reuse the index.
+    let tmp = tempfile::TempDir::new().unwrap();
+    let base = std::env::var("LIVE_WORKDIR").map(PathBuf::from).unwrap_or_else(|_| tmp.path().to_path_buf());
+    let (root, app) = (base.join("root"), base.join("appdata"));
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&app).unwrap();
+    let (root, app) = (fs::canonicalize(root).unwrap(), fs::canonicalize(app).unwrap());
+    let ws = WorkspaceState::new(&app).unwrap();
+    ws.set_root(&root).unwrap();
+
+    // Copy notes and transcripts; media files become empty placeholders.
+    let c = root.join(src.file_name().unwrap());
+    fn copy(from: &Path, to: &Path, counts: &mut (usize, usize)) {
+        for e in fs::read_dir(from).unwrap().flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let p = e.path();
+            if name.starts_with('.') || name == "node_modules" {
+                continue;
+            }
+            if p.is_dir() {
+                copy(&p, &to.join(&name), counts);
+            } else if name.ends_with(".md") || name.ends_with(".transcription.json") {
+                fs::create_dir_all(to).unwrap();
+                let dest = to.join(&name);
+                if !dest.exists() {
+                    fs::copy(&p, &dest).unwrap();
+                }
+                if name.ends_with(".md") { counts.0 += 1 } else { counts.1 += 1 }
+            } else if job::MEDIA_EXTS.iter().any(|x| name.to_lowercase().ends_with(&format!(".{x}"))) {
+                fs::create_dir_all(to).unwrap();
+                let dest = to.join(&name);
+                if !dest.exists() {
+                    fs::write(dest, "").unwrap();
+                }
+            }
+        }
+    }
+    let mut counts = (0, 0);
+    copy(&src, &c, &mut counts);
+    println!("copied {} notes, {} transcripts", counts.0, counts.1);
+    let c = fs::canonicalize(&c).unwrap();
+
+    // Index (resumes / skips unchanged files with LIVE_WORKDIR).
+    let provider = OllamaNative::new("http://127.0.0.1:11434", None);
+    let t = Target { provider_id: "ollama".into(), model: embed_model.clone(), dimensions: Some(1024), batch_size: 16, cloud: false };
+    let started = std::time::Instant::now();
+    let mut emb = job::HttpEmbedder { client: build_client(), provider: &provider, model: embed_model.clone(), dimensions: Some(1024) };
+    let outcome = make_job(&ws, &c, t, false).run(&mut emb, &|| false, &mut |_| {}).await.unwrap();
+    println!("index: {:.0}s {outcome:?}", started.elapsed().as_secs_f32());
+    assert!(outcome.complete);
+
+    // The chat request, as llm_chat builds it.
+    let mut providers = config::default_providers();
+    providers[0].default_model = Some(chat_model.clone());
+    let llm = LlmState::new(
+        Registry::new(app.clone(), providers, Arc::new(MemoryStore::default())),
+        embed_settings::EmbeddingStore::new(app.clone(), embed_settings::EmbeddingSettings { provider_id: "ollama".into(), model: embed_model, dimensions: Some(1024), batch_size: 16 }),
+    );
+    let messages = vec![ChatMessage { role: Role::User, content: question.clone() }];
+    let (_, report) = context::build(&ws, &[], &messages, context::DEFAULT_CONTEXT_WINDOW);
+    let room = context::room_for_passages(&report);
+    let req = RetrievalRequest { path: c.display().to_string(), k: None, budget: None };
+    let started = std::time::Instant::now();
+    let (block, r) = retrieve_for_chat(&llm, &ws, &SearchCache::default(), &req, &question, room).await.unwrap();
+    println!("search: {:.2}s, mode {}, {} tokens of {} budget, {} chunks searched", started.elapsed().as_secs_f32(), r.mode, r.tokens, r.budget, r.chunks_searched);
+    for (i, p) in r.passages.iter().enumerate() {
+        println!("  {}. {:.3?} {}", i + 1, p.similarity, p.label);
+    }
+    let top3 = r.passages.iter().take(3).any(|p| p.path.contains(&expect));
+    assert_eq!(r.mode, "hybrid");
+
+    let mut all = vec![ChatMessage { role: Role::System, content: block.unwrap() }];
+    all.extend(messages);
+    let (_, chat) = llm.provider("ollama").await.unwrap();
+    let mut answer = String::new();
+    let started = std::time::Instant::now();
+    stream_chat(&llm.client, chat.as_ref(), &ChatRequest { model: chat_model, messages: all, ..Default::default() }, &CancellationToken::new(), |ch, d| {
+        if matches!(ch, Channel::Content) {
+            answer.push_str(d);
+        }
+    })
+    .await
+    .unwrap();
+    println!("answer ({:.0}s):\n{answer}\n", started.elapsed().as_secs_f32());
+
+    // Links: each must resolve; one must be a moment in the expected lecture.
+    // Markdown links count as written; bare or bracketed URLs as the app
+    // links them (`linkBareRefs`).
+    let mut links: Vec<(&str, bool)> = Vec::new();
+    for (i, _) in answer.match_indices("adrianlm://open?path=") {
+        let l = answer[i..].split([')', ' ', '>', '"', ']', '\n']).next().unwrap().trim_end_matches(['.', ',', ';', ':']);
+        links.push((l, answer[..i].ends_with("](")));
+    }
+    let proper = links.iter().filter(|l| l.1).count();
+    println!("links: {} Markdown, {} bare (linked by the app)", proper, links.len() - proper);
+    let mut cited = false;
+    for (l, _) in &links {
+        let (path, frag) = l["adrianlm://open?path=".len()..].split_once('#').unwrap_or((&l["adrianlm://open?path=".len()..], ""));
+        let path = urlencoding_decode(path);
+        let ok = crate::llm::context::check_ref(&ws, &path).is_ok();
+        println!("  link {l} -> {}", if ok { "ok" } else { "DOES NOT RESOLVE" });
+        cited |= ok && path.contains(&expect) && frag.starts_with("t=");
+    }
+    // Bare [mm:ss] the app links (linkPassageTimes): inside exactly one lecture's passage.
+    let mut linked_by_app = 0;
+    let mut rest = answer.as_str();
+    while let Some(i) = rest.find('[') {
+        rest = &rest[i + 1..];
+        let Some(j) = rest.find(']') else { break };
+        let (ts, after) = (&rest[..j], &rest[j + 1..]);
+        let parts: Vec<u64> = ts.split(':').filter_map(|x| x.parse().ok()).collect();
+        if after.starts_with('(') || !(2..=3).contains(&parts.len()) || parts.len() != ts.split(':').count() {
+            continue;
+        }
+        let t = parts.iter().fold(0, |acc, x| acc * 60 + x) as f64;
+        let media: std::collections::BTreeSet<&str> = r
+            .passages
+            .iter()
+            .filter(|p| p.start.is_some_and(|s| t >= s - 5.0) && p.end.is_some_and(|e| t <= e + 5.0))
+            .map(|p| p.path.as_str())
+            .collect();
+        if media.len() == 1 && media.first().unwrap().contains(&expect) && crate::llm::context::check_ref(&ws, media.first().unwrap()).is_ok() {
+            linked_by_app += 1;
+        }
+    }
+    println!("explicit #t= link to the lecture: {cited}; bare timestamps the app links to it: {linked_by_app}");
+    assert!(top3, "expected lecture not in the top 3 passages");
+    assert!(cited || linked_by_app > 0, "the answer does not cite the expected lecture with a working #t= link");
+}
+
+/// Percent-decoding for the live test's link check.
+fn urlencoding_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }

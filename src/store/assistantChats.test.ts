@@ -65,7 +65,7 @@ describe("chat persistence (L7)", () => {
     expect(saved).toHaveLength(1);
     const first = saved[0];
     expect(first.scope).toEqual(course);
-    expect(first.meta).toEqual({ providerId: "ollama", model: "m", attachments: [] });
+    expect(first.meta).toEqual({ providerId: "ollama", model: "m", attachments: [], searchCourse: false });
     expect((first.messages as { role: string; status: string }[]).map((m) => [m.role, m.status])).toEqual([
       ["user", "done"],
       ["assistant", "done"],

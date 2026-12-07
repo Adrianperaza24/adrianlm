@@ -85,7 +85,8 @@ export function refHref(path: string, anchor: RefAnchor): string {
  * Turn `[12:30]` / `[1:02:03]` timestamps (not already links, not in code)
  * into references to `mediaPath`. Used for transcript summaries.
  */
-export function linkTimestamps(markdown: string, mediaPath: string): string {
+export function linkTimestamps(markdown: string, mediaPath: string | ((seconds: number) => string | null)): string {
+  const mediaFor = typeof mediaPath === "string" ? () => mediaPath : mediaPath;
   const parts = markdown.split(/(```[\s\S]*?```|`[^`\n]*`)/g);
   return parts
     .map((part, i) =>
@@ -93,8 +94,47 @@ export function linkTimestamps(markdown: string, mediaPath: string): string {
         ? part
         : part.replace(/(?<!\\)\[((?:\d+:)?\d{1,2}:\d{2})\](?!\()/g, (whole, ts: string) => {
             const seconds = parseTime(ts);
-            return seconds === null ? whole : `[${ts}](${refHref(mediaPath, { kind: "time", seconds })})`;
+            const media = seconds === null ? null : mediaFor(seconds);
+            return seconds === null || !media ? whole : `[${ts}](${refHref(media, { kind: "time", seconds })})`;
           }),
+    )
+    .join("");
+}
+
+/** Link text for a reference URL: the time, the heading slug or the file name. */
+function refLabel(url: string): string {
+  const r = parseRef(url);
+  if (!r) return url;
+  if (r.anchor?.kind === "time") {
+    const s = Math.floor(r.anchor.seconds);
+    const h = Math.floor(s / 3600);
+    const mm = String(Math.floor((s % 3600) / 60)).padStart(2, "0");
+    return `${h ? `${h}:` : ""}${mm}:${String(s % 60).padStart(2, "0")}`;
+  }
+  if (r.anchor?.kind === "heading") return r.anchor.slug;
+  return r.path.split("/").pop() ?? r.path;
+}
+
+const REF_URL = String.raw`adrianlm://open\?[^\s<>()\[\]]+`;
+
+/**
+ * Reference URLs a model wrote without Markdown link syntax — `[adrianlm://…]`
+ * or a bare `adrianlm://…` — become links (not in code; real links and
+ * `<…>` autolinks are left alone). Small models often do this.
+ */
+export function linkBareRefs(markdown: string): string {
+  const parts = markdown.split(/(```[\s\S]*?```|`[^`\n]*`)/g);
+  return parts
+    .map((part, i) =>
+      i % 2 === 1
+        ? part
+        : part
+            .replace(new RegExp(String.raw`(?<!\]\()\[(${REF_URL})\](?!\()`, "g"), (_w, url: string) => `[${refLabel(url)}](${url})`)
+            .replace(new RegExp(String.raw`(?<![(<\[\w])(${REF_URL})`, "g"), (_whole: string, url: string) => {
+              const m = /[.,;:!?]+$/.exec(url);
+              const clean = m ? url.slice(0, m.index) : url;
+              return `[${refLabel(clean)}](${clean})${m ? m[0] : ""}`;
+            }),
     )
     .join("");
 }

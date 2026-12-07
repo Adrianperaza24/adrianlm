@@ -28,6 +28,7 @@ use super::registry::{KeyUpdate, ProviderInput, SaveResult};
 use crate::workspace::WorkspaceState;
 use super::{list_models, stream_chat, ChatMessage, ChatRequest, LlmError, LlmState};
 use crate::commands::TranscriptionJobs;
+use crate::retrieval::commands::{RetrievalRequest, SearchCache};
 
 type Llm<'a> = tauri::State<'a, LlmState>;
 
@@ -49,6 +50,8 @@ pub struct ChatStarted {
     pub warning: Option<String>,
     /// What was attached, and what had to be cut (L4). None without attachments.
     pub context: Option<ContextReport>,
+    /// What "Search course" added (R5). None when it was off.
+    pub retrieval: Option<crate::retrieval::commands::Retrieval>,
 }
 
 #[derive(Clone, Serialize)]
@@ -158,6 +161,8 @@ pub async fn llm_chat(
     model: Option<String>,
     messages: Vec<ChatMessage>,
     context_refs: Option<Vec<ContextRef>>,
+    search: tauri::State<'_, SearchCache>,
+    retrieval: Option<RetrievalRequest>,
 ) -> Result<ChatStarted, String> {
     validate_request_id(&request_id)?;
     if messages.is_empty() {
@@ -165,18 +170,35 @@ pub async fn llm_chat(
     }
     let (cfg, provider) = llm.provider(&provider_id).await?;
 
-    // Attachments become one system message in front of the conversation.
-    let (messages, context) = match context_refs.filter(|r| !r.is_empty()) {
-        Some(refs) => {
-            let (system, report) = build_context(&ws, &cfg, refs, messages.clone()).await?;
-            let mut all = Vec::with_capacity(messages.len() + 1);
-            if let Some(content) = system {
-                all.push(ChatMessage { role: super::Role::System, content });
-            }
-            all.extend(messages);
-            (all, Some(report))
+    // Attachments (L4) and course passages (R5) become one system message
+    // in front of the conversation; passages get the room attachments leave.
+    let refs = context_refs.unwrap_or_default();
+    let mut context = None;
+    let mut retrieved = None;
+    let mut system = Vec::new();
+    if !refs.is_empty() || retrieval.is_some() {
+        let (attached, report) = build_context(&ws, &cfg, refs.clone(), messages.clone()).await?;
+        system.extend(attached);
+        if let Some(req) = &retrieval {
+            let question = messages.iter().rev().find(|m| m.role == super::Role::User).map(|m| m.content.as_str()).unwrap_or("");
+            let room = context::room_for_passages(&report);
+            let (block, r) = crate::retrieval::commands::retrieve_for_chat(&llm, &ws, &search, req, question, room)
+                .await
+                .map_err(|e| e.message)?;
+            system.extend(block);
+            retrieved = Some(r);
         }
-        None => (messages, None),
+        if !refs.is_empty() {
+            context = Some(report);
+        }
+    }
+    let messages = if system.is_empty() {
+        messages
+    } else {
+        let mut all = Vec::with_capacity(messages.len() + 1);
+        all.push(ChatMessage { role: super::Role::System, content: system.join("\n\n") });
+        all.extend(messages);
+        all
     };
     let model = model
         .filter(|m| !m.trim().is_empty())
@@ -211,7 +233,7 @@ pub async fn llm_chat(
         }
     });
 
-    Ok(ChatStarted { model, warning, context })
+    Ok(ChatStarted { model, warning, context, retrieval: retrieved })
 }
 
 #[derive(Serialize)]

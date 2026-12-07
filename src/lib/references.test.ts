@@ -18,6 +18,7 @@ const {
   parseRef,
   refHref,
   linkTimestamps,
+  linkBareRefs,
   checkRef,
   clearRefCache,
   openReference,
@@ -107,6 +108,19 @@ describe("parseRef", () => {
     const href = refHref("a b/c#d.md", { kind: "heading", slug: "x" });
     expect(parseRef(href)).toEqual({ path: "a b/c#d.md", anchor: { kind: "heading", slug: "x" } });
     expect(parseRef(refHref("v.mp4", { kind: "time", seconds: 61.7 }))?.anchor).toEqual({ kind: "time", seconds: 61 });
+  });
+});
+
+describe("linkBareRefs", () => {
+  it("turns bracketed or bare reference URLs into links, leaving links and code alone", () => {
+    const u = "adrianlm://open?path=A%20B/lec%203.mp4#t=1004";
+    expect(linkBareRefs(`Counts [${u}].`)).toBe(`Counts [16:44](${u}).`);
+    expect(linkBareRefs(`See ${u}. Next`)).toBe(`See [16:44](${u}). Next`);
+    expect(linkBareRefs("[adrianlm://open?path=w/n.md#matrix-rank]")).toBe("[matrix-rank](adrianlm://open?path=w/n.md#matrix-rank)");
+    expect(linkBareRefs("[adrianlm://open?path=w/n.md]")).toBe("[n.md](adrianlm://open?path=w/n.md)");
+    expect(linkBareRefs("[adrianlm://open?path=l.mp4#t=4000]")).toBe("[1:06:40](adrianlm://open?path=l.mp4#t=4000)");
+    const kept = `[Rank](${u}) <${u}> \`${u}\` [${u}](${u})`;
+    expect(linkBareRefs(kept)).toBe(kept);
   });
 });
 
