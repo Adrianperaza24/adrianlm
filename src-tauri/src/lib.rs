@@ -70,6 +70,7 @@ pub fn run() {
             commands::get_platform,
             commands::resolve_course,
             commands::mark_course,
+            commands::course_status,
             commands::ensure_course_whiteboard,
             commands::pick_directory,
             commands::restore_workspace,

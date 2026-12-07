@@ -1,3 +1,4 @@
+import type { CourseMarks } from "../lib/course";
 import { create } from "zustand";
 import { invoke } from "@tauri-apps/api/core";
 import { useSettingsStore } from "./settingsStore";
@@ -7,6 +8,8 @@ export interface FileNode {
   name: string;
   path: string;
   isDir: boolean;
+  /** Set on folders marked as a course. */
+  course?: CourseMarks;
 }
 
 interface FileSystemStore {

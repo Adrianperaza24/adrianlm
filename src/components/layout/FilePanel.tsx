@@ -8,7 +8,8 @@ import { TemplateMenu } from "./TemplateMenu";
 import { FileContextMenu, type ContextMenuAction, type TargetItem } from "./FileContextMenu";
 import { DeleteConfirmModal } from "./DeleteConfirmModal";
 import { PromptModal } from "./PromptModal";
-import { ensureCourseWhiteboard, markCourse } from "../../lib/course";
+import { courseStatus, ensureCourseWhiteboard, markCourse, type CourseMarks } from "../../lib/course";
+import { CourseBadge } from "./CourseBadge";
 import {
   getTemplates,
   createEmptyFile,
@@ -59,6 +60,22 @@ interface PromptConfig {
 export function FilePanel() {
   const { rootPath, rootName, selectedPath, openFolder, openFile, refreshKey, triggerRefresh } = useFileSystemStore();
   const [rootChildren, setRootChildren] = useState<FileNode[] | null>(null);
+  const [rootCourse, setRootCourse] = useState<CourseMarks | null>(null);
+
+  // Badge for the workspace root itself (it is not a tree row).
+  useEffect(() => {
+    if (!rootPath) {
+      setRootCourse(null);
+      return;
+    }
+    let live = true;
+    courseStatus(rootPath)
+      .then((m) => live && setRootCourse(m))
+      .catch((err) => console.error("[FilePanel] Failed to read course status:", err));
+    return () => {
+      live = false;
+    };
+  }, [rootPath, refreshKey]);
   const [timelineOpen, setTimelineOpen] = useState(true);
   const [menuAnchor, setMenuAnchor] = useState<DOMRect | null>(null);
   const menuOpen = Boolean(menuAnchor);
@@ -108,7 +125,7 @@ export function FilePanel() {
     setContextMenu({
       isOpen: true,
       position: { x: e.clientX, y: e.clientY },
-      target: { path: node.path, name: node.name, isDir: node.isDir },
+      target: { path: node.path, name: node.name, isDir: node.isDir, isCourse: !!node.course },
     });
   };
 
@@ -251,6 +268,7 @@ export function FilePanel() {
         if (target?.isDir) {
           try {
             await markCourse(target.path);
+            triggerRefresh(); // shows the course badge
           } catch (err) {
             console.error("[FilePanel] Failed to mark course:", err);
           }
@@ -260,6 +278,7 @@ export function FilePanel() {
       case "open-course-whiteboard":
         try {
           openFile(await ensureCourseWhiteboard(targetDir!));
+          triggerRefresh(); // first open marks the course and creates the whiteboard
         } catch (err) {
           console.error("[FilePanel] Failed to open course whiteboard:", err);
         }
@@ -294,8 +313,11 @@ export function FilePanel() {
     <div className="flex h-full flex-col bg-surface min-h-0">
       {/* Header */}
       <div className="flex items-center justify-between px-3 py-2 border-b border-subtle shrink-0">
-        <span className="text-xs uppercase tracking-wider text-secondary font-medium truncate">
-          {rootName ?? "Explorer"}
+        <span className="flex items-center gap-1.5 min-w-0">
+          <span className="text-xs uppercase tracking-wider text-secondary font-medium truncate">
+            {rootName ?? "Explorer"}
+          </span>
+          {rootCourse && <CourseBadge marks={rootCourse} />}
         </span>
         <div className="flex items-center gap-1">
           <button

@@ -27,6 +27,9 @@ pub struct FileNode {
     pub name: String,
     pub path: String,
     pub is_dir: bool,
+    /// Set on folders marked as a course (explorer badge).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub course: Option<course::CourseMarks>,
 }
 
 /// Makes `path` the workspace root and opens the asset protocol for it.
@@ -112,6 +115,7 @@ pub fn read_dir(ws: Ws<'_>, path: String) -> Result<Vec<FileNode>, String> {
 
             Some(FileNode {
                 name,
+                course: if is_dir { course::marks(&path) } else { None },
                 path: path.to_string_lossy().to_string(),
                 is_dir,
             })
@@ -880,6 +884,12 @@ pub fn resolve_course(ws: Ws<'_>, path: String) -> Result<String, String> {
     course::resolve_course(&ws, Path::new(&path)).map(|p| path_string(&p))
 }
 
+/// Course badge for one folder (used for the workspace root header).
+#[tauri::command]
+pub fn course_status(ws: Ws<'_>, folder: String) -> Result<Option<course::CourseMarks>, String> {
+    course::course_status(&ws, Path::new(&folder))
+}
+
 /// "Mark as course": creates `<folder>/.adrianlm/`.
 #[tauri::command]
 pub fn mark_course(ws: Ws<'_>, folder: String) -> Result<String, String> {
@@ -1139,6 +1149,7 @@ pub fn get_templates(ws: Ws<'_>) -> Result<Vec<FileNode>, String> {
             name: file_name,
             path: path_string(&path),
             is_dir: path.is_dir(),
+            course: None,
         });
     }
     result.sort_by(|a, b| match (a.is_dir, b.is_dir) {

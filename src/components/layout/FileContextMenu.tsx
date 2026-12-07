@@ -21,6 +21,8 @@ export interface TargetItem {
   path: string;
   name: string;
   isDir: boolean;
+  /** Folder is already marked as a course. */
+  isCourse?: boolean;
 }
 
 interface FileContextMenuProps {
@@ -209,7 +211,15 @@ export function FileContextMenu({
           <div className="h-px bg-subtle my-1" />
 
           {/* Course (roadmap §4): the workspace root is a course by default. */}
-          {!isRoot && (
+          {!isRoot && target?.isCourse && (
+            <div className="w-full px-3 py-1.5 flex items-center gap-2 text-muted cursor-default">
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5">
+                <path d="M3 8.5l3 3 7-7" />
+              </svg>
+              Marked as Course
+            </div>
+          )}
+          {!isRoot && !target?.isCourse && (
             <button
               className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-hover hover:text-primary transition-colors"
               onClick={() => handleAction({ type: "mark-course" })}

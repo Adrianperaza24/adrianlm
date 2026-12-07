@@ -46,6 +46,28 @@ fn folder_in_workspace(ws: &WorkspaceState, path: &Path) -> Result<(PathBuf, Pat
     Ok((root, folder))
 }
 
+/// Course facts about one folder, for the explorer badge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CourseMarks {
+    pub has_whiteboard: bool,
+}
+
+/// `Some` when `dir` itself is marked as a course. No path guard: callers
+/// pass folders they already resolved inside the workspace.
+pub fn marks(dir: &Path) -> Option<CourseMarks> {
+    let marker = dir.join(MARKER_DIR);
+    marker.is_dir().then(|| CourseMarks {
+        has_whiteboard: marker.join(WHITEBOARD_FILE).is_file(),
+    })
+}
+
+/// `marks` for a folder in the workspace (guarded).
+pub fn course_status(ws: &WorkspaceState, folder: &Path) -> Result<Option<CourseMarks>, String> {
+    let (_, dir) = folder_in_workspace(ws, folder)?;
+    Ok(marks(&dir))
+}
+
 fn has_marker(dir: &Path) -> bool {
     dir.join(MARKER_DIR).is_dir()
 }
@@ -212,6 +234,19 @@ mod tests {
         let f = fixture();
         fs::create_dir_all(f.root.join(MARKER_DIR).join(WHITEBOARD_FILE)).unwrap();
         assert!(ensure_course_whiteboard(&f.ws, &f.root).is_err());
+    }
+
+    #[test]
+    fn course_status_reports_marker_and_whiteboard() {
+        let f = fixture();
+        let a = f.root.join("a");
+        assert_eq!(course_status(&f.ws, &a).unwrap(), None);
+        mark_course(&f.ws, &a).unwrap();
+        assert_eq!(course_status(&f.ws, &a).unwrap(), Some(CourseMarks { has_whiteboard: false }));
+        ensure_course_whiteboard(&f.ws, &a).unwrap();
+        assert_eq!(course_status(&f.ws, &a).unwrap(), Some(CourseMarks { has_whiteboard: true }));
+        assert_eq!(course_status(&f.ws, &f.root.join("a/b")).unwrap(), None, "only the marked folder itself");
+        assert!(course_status(&f.ws, &f.outside).is_err());
     }
 
     #[test]

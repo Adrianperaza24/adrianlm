@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type { FileNode } from "../../store/fileSystemStore";
 import { useFileSystemStore } from "../../store/fileSystemStore";
 import { FileIcon } from "../icons/FileIcon";
+import { CourseBadge } from "./CourseBadge";
 
 interface TreeNodeProps {
   node: FileNode;
@@ -148,6 +149,7 @@ export function TreeNode({ node, depth = 0, onContextMenuNode }: TreeNodeProps) 
           {stem}
           {ext && <span className={isSelected ? "text-secondary" : "text-muted"}>{ext}</span>}
         </span>
+        {node.course && <CourseBadge marks={node.course} />}
       </div>
 
       {node.isDir && isExpanded && children && (
