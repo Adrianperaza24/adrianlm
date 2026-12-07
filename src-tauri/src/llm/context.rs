@@ -26,8 +26,8 @@ const MAX_SELECTION_CHARS: usize = 200_000;
 /// Tokens kept free for the model's answer.
 pub const RESERVED_OUTPUT_TOKENS: usize = 1024;
 /// Tokens for the instructions and the tags around each source.
-const FRAME_TOKENS: usize = 120;
-const PER_SOURCE_TOKENS: usize = 20;
+const FRAME_TOKENS: usize = 320;
+const PER_SOURCE_TOKENS: usize = 40;
 /// Context window assumed when a provider has none configured.
 pub const DEFAULT_CONTEXT_WINDOW: usize = 16_384;
 
@@ -158,6 +158,43 @@ pub fn resolve_for_context(ws: &WorkspaceState, path: &Path) -> Result<(PathBuf,
     Ok((resolved.clone(), rel.display().to_string()))
 }
 
+/// A path cited in a reference link (L8), checked before it becomes clickable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RefTarget {
+    /// As cited.
+    pub path: String,
+    /// The file to open; None when the reference is not allowed or missing.
+    pub abs: Option<String>,
+}
+
+/// Resolve a cited path: relative to the workspace root (absolute paths
+/// inside it are accepted too), no `..`, an existing file, not on the
+/// deny-list. Same rules as attaching a file.
+pub fn check_ref(ws: &WorkspaceState, path: &str) -> Result<PathBuf, String> {
+    if path.is_empty() || path.len() > 4096 || path.contains('\0') {
+        return Err("invalid reference".into());
+    }
+    let p = Path::new(path);
+    if p.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return Err("invalid reference".into());
+    }
+    let root = ws.require_root().map_err(|e| e.to_string())?;
+    let candidate = if p.is_absolute() { p.to_path_buf() } else { root.join(p) };
+    let (abs, _) = resolve_for_context(ws, &candidate)?;
+    if !abs.is_file() {
+        return Err("not a file".into());
+    }
+    Ok(abs)
+}
+
+pub fn check_refs(ws: &WorkspaceState, paths: &[String]) -> Vec<RefTarget> {
+    paths
+        .iter()
+        .map(|p| RefTarget { path: p.clone(), abs: check_ref(ws, p).ok().map(|a| a.display().to_string()) })
+        .collect()
+}
+
 fn read_text(path: &Path) -> Result<String, String> {
     let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
     if meta.len() > MAX_FILE_BYTES {
@@ -175,14 +212,31 @@ fn file_name(p: &str) -> String {
 struct Source {
     kind: &'static str,
     label: String,
+    /// Workspace-relative path the model may cite (L8); None for selections.
+    path: Option<String>,
     body: Result<String, String>,
+}
+
+/// Percent-encode a relative path for a reference link: unreserved
+/// characters and `/` stay, everything else (spaces, accents, `#`, `?`) is
+/// encoded, so the model can paste it into a Markdown link as is.
+pub fn encode_ref_path(rel: &str) -> String {
+    let mut out = String::with_capacity(rel.len());
+    for b in rel.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 fn load(ws: &WorkspaceState, r: &ContextRef) -> Source {
     match r {
         ContextRef::File { path } => match resolve_for_context(ws, Path::new(path)) {
-            Ok((abs, rel)) => Source { kind: "note", label: rel, body: read_text(&abs) },
-            Err(e) => Source { kind: "note", label: file_name(path), body: Err(e) },
+            Ok((abs, rel)) => Source { kind: "note", path: Some(rel.clone()), label: rel, body: read_text(&abs) },
+            Err(e) => Source { kind: "note", label: file_name(path), path: None, body: Err(e) },
         },
         ContextRef::Transcript { media_path, start_sec, end_sec } => {
             let range = match (start_sec, end_sec) {
@@ -196,12 +250,13 @@ fn load(ws: &WorkspaceState, r: &ContextRef) -> Source {
             match resolve_for_context(ws, Path::new(media_path)) {
                 Ok((abs, rel)) => Source {
                     kind: "transcript",
+                    path: Some(rel.clone()),
                     label: format!("{rel} (transcript{range})"),
                     body: transcript::read_transcript(ws, &abs)
                         .map_err(|_| "no transcript yet; transcribe the file first".to_string())
                         .and_then(|data| format_transcript(&data, *start_sec, *end_sec)),
                 },
-                Err(e) => Source { kind: "transcript", label: file_name(media_path), body: Err(e) },
+                Err(e) => Source { kind: "transcript", label: file_name(media_path), path: None, body: Err(e) },
             }
         }
         ContextRef::Selection { path, text } => {
@@ -213,7 +268,7 @@ fn load(ws: &WorkspaceState, r: &ContextRef) -> Source {
             } else {
                 Ok(text.clone())
             };
-            Source { kind: "selection", label, body }
+            Source { kind: "selection", label, path: None, body }
         }
     }
 }
@@ -230,7 +285,12 @@ fn truncate_to_tokens(text: &str, tokens: usize) -> String {
 
 const PREAMBLE: &str = "The user attached the material below from their study workspace. \
 Answer from it and name the source you used. If the material does not contain the answer, say that \
-before answering from general knowledge. Transcript lines are \"[mm:ss] Speaker: text\".";
+before answering from general knowledge. Transcript lines are \"[mm:ss] Speaker: text\".\n\
+Cite the exact place you used as a Markdown link the user can click:\n\
+- a note section: [Heading text](adrianlm://open?path=<path>#<slug>), where <slug> is the heading in \
+lowercase with spaces as hyphens and punctuation removed (\"## Loss Functions!\" -> loss-functions);\n\
+- a transcript moment: [12:30](adrianlm://open?path=<path>#t=750), with the time in seconds.\n\
+Copy <path> exactly from the source's path attribute. Only link to the sources below.";
 
 /// Load, budget and format the context. Returns the system message (None when
 /// nothing usable was attached) and the report.
@@ -280,7 +340,13 @@ pub fn build(
                     remaining = remaining.saturating_sub(item.used_tokens + PER_SOURCE_TOKENS);
                     report.used_tokens += item.used_tokens;
                     let attr = src.label.replace('"', "'");
-                    parts.push(format!("<source kind=\"{}\" name=\"{}\">\n{}\n</source>", src.kind, attr, text.trim_end()));
+                    let path_attr = src.path.as_deref().map(|p| format!(" path=\"{}\"", encode_ref_path(p))).unwrap_or_default();
+                    parts.push(format!(
+                        "<source kind=\"{}\" name=\"{}\"{path_attr}>\n{}\n</source>",
+                        src.kind,
+                        attr,
+                        text.trim_end()
+                    ));
                 }
             }
         }
@@ -383,8 +449,9 @@ mod tests {
         ];
         let (msg, report) = build(&ws, &refs, &[], 16_384);
         let msg = msg.unwrap();
-        assert!(msg.contains("<source kind=\"note\" name=\"week1.md\">\n# Week 1\nLoss functions.\n</source>"));
-        assert!(msg.contains("<source kind=\"transcript\" name=\"lecture.mp4 (transcript)\">\n[00:05] Speaker 2: Hi\n</source>"));
+        assert!(msg.contains("<source kind=\"note\" name=\"week1.md\" path=\"week1.md\">\n# Week 1\nLoss functions.\n</source>"));
+        assert!(msg.contains("<source kind=\"transcript\" name=\"lecture.mp4 (transcript)\" path=\"lecture.mp4\">\n[00:05] Speaker 2: Hi\n</source>"));
+        assert!(msg.contains("adrianlm://open?path=<path>#t=750"));
         assert!(msg.contains("<source kind=\"selection\" name=\"Selection from week1.md\">"));
         assert!(!msg.contains("SECRET"));
         assert_eq!(report.items.len(), 5);
@@ -423,6 +490,35 @@ mod tests {
         let history = vec![ChatMessage { role: Role::User, content: "x".repeat(20_000) }];
         let (msg, report) = build(&ws, &[], &history, window);
         assert!(msg.is_none() && report.over_budget && report.available_tokens == 0);
+    }
+
+    #[test]
+    fn frame_reserve_covers_the_preamble() {
+        assert!(estimate_tokens(PREAMBLE) + 40 <= FRAME_TOKENS, "{}", estimate_tokens(PREAMBLE));
+    }
+
+    #[test]
+    fn cited_paths_are_checked_like_attachments() {
+        let (_tmp, root, ws) = test_workspace();
+        fs::create_dir_all(root.join("Week 1/.git")).unwrap();
+        fs::write(root.join("Week 1/notes é.md"), "x").unwrap();
+        fs::write(root.join("Week 1/.git/config"), "x").unwrap();
+        fs::write(root.join(".env"), "x").unwrap();
+        let outside = root.parent().unwrap().join("outside.md");
+        fs::write(&outside, "x").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("link.md")).unwrap();
+
+        let ok = check_ref(&ws, "Week 1/notes é.md").unwrap();
+        assert_eq!(ok, root.join("Week 1/notes é.md"));
+        assert_eq!(check_ref(&ws, &root.join("Week 1/notes é.md").display().to_string()).unwrap(), ok);
+        for bad in ["", ".env", "Week 1/.git/config", "Week 1", "missing.md", "../outside.md", "Week 1/../.env", "link.md"] {
+            assert!(check_ref(&ws, bad).is_err(), "{bad:?}");
+        }
+        assert!(check_ref(&ws, &outside.display().to_string()).is_err());
+
+        let r = check_refs(&ws, &["Week 1/notes é.md".into(), ".env".into()]);
+        assert!(r[0].abs.is_some() && r[1].abs.is_none());
+        assert_eq!(encode_ref_path("Week 1/notes é.md"), "Week%201/notes%20%C3%A9.md");
     }
 
     #[test]

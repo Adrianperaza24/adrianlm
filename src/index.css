@@ -655,3 +655,12 @@ body,
 /* Tailwind's preflight removes list markers. */
 .chat-prose.notebook-prose ul { list-style: disc; }
 .chat-prose.notebook-prose ol { list-style: decimal; }
+/* Reference links (L8): checked by Rust before they become clickable. */
+.chat-prose .ref-link {
+  color: var(--accent);
+  text-decoration: underline;
+  text-decoration-style: dotted;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+.chat-prose .ref-link:hover { text-decoration-style: solid; }

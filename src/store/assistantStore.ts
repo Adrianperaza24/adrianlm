@@ -46,6 +46,8 @@ export interface ChatMsg {
   progress?: SummaryProgress | null;
   /** Summary: number of transcript parts. */
   parts?: number;
+  /** Summary (L8): the media file its [mm:ss] timestamps link to. */
+  source?: string;
 }
 
 export interface Conversation {
@@ -150,6 +152,7 @@ function toStored(m: ChatMsg): StoredMessage {
     ...(m.model ? { model: m.model } : {}),
     ...(m.usage ? { usage: m.usage } : {}),
     ...(m.parts ? { parts: m.parts } : {}),
+    ...(m.source ? { source: m.source } : {}),
   };
 }
 
@@ -164,6 +167,7 @@ function fromStored(m: StoredMessage): ChatMsg {
     ...(m.model ? { model: m.model } : {}),
     ...(m.usage ? { usage: m.usage } : {}),
     ...(m.parts ? { parts: m.parts } : {}),
+    ...(m.source ? { source: m.source } : {}),
   };
 }
 
@@ -305,6 +309,7 @@ export const useAssistantStore = create<AssistantStore>((set, get) => {
       if (!c || c.requestId) return;
       const reply = begin(key, c, `Summarize the transcript of ${baseName(mediaPath)}`);
       if (!reply) return;
+      patchMsg(key, reply.id, () => ({ source: mediaPath }));
       const h = summarizeTranscript({
         providerId: c.providerId!,
         model: c.model ?? undefined,

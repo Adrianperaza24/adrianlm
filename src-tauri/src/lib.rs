@@ -134,6 +134,7 @@ pub fn run() {
             llm::commands::llm_chat,
             llm::commands::llm_preview_context,
             llm::commands::llm_summarize_transcript,
+            llm::commands::llm_check_refs,
             llm::commands::llm_cancel,
             chats::chat_list,
             chats::chat_load,

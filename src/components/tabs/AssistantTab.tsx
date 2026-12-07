@@ -11,6 +11,7 @@ import { chatTabName, defaultChatScope, patchTabConfig } from "../../lib/assista
 import { sameScope, type ChatScope } from "../../lib/chats";
 import { insertIntoNote, useNoteTarget } from "../../store/noteEditorStore";
 import type { SummaryProgress } from "../../lib/llm";
+import { linkTimestamps } from "../../lib/references";
 
 /**
  * Assistant tab (roadmap L3). All state lives in `assistantStore`, keyed by
@@ -102,7 +103,7 @@ function AssistantMessage({ m }: { m: ChatMsg }) {
       )}
       {m.content ? (
         <div className="chat-prose notebook-prose select-text">
-          <MarkdownRenderer content={m.content} />
+          <MarkdownRenderer content={m.source ? linkTimestamps(m.content, m.source) : m.content} references />
         </div>
       ) : (
         m.status === "streaming" &&
