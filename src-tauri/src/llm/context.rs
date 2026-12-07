@@ -357,6 +357,77 @@ pub fn build(
     (message, report)
 }
 
+/// A passage found by searching the course (R5), already checked with the
+/// attach guard by the search.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Passage {
+    /// `note` or `transcript`.
+    pub kind: &'static str,
+    /// "week3/notes.md › Week 3 › Rank" or "week6/lecture.mp4 · 10:00–14:00".
+    pub label: String,
+    /// Workspace-relative path (the media file for transcripts).
+    pub path: String,
+    /// L8 fragment: heading slug or `t=<seconds>`.
+    pub anchor: Option<String>,
+    pub text: String,
+}
+
+/// Tokens for the passages' instructions; budget passages with this taken off.
+pub const PASSAGES_FRAME_TOKENS: usize = 300;
+/// Tokens for the tags around one passage.
+pub const PER_PASSAGE_TOKENS: usize = PER_SOURCE_TOKENS + 20;
+
+/// Tokens left for passages after the history, the answer reserve and the
+/// attachments in `report`.
+pub fn room_for_passages(report: &ContextReport) -> usize {
+    let attached = report.items.iter().filter(|i| i.used_tokens > 0).count();
+    report
+        .available_tokens
+        .saturating_sub(report.used_tokens + attached * PER_SOURCE_TOKENS + PASSAGES_FRAME_TOKENS)
+}
+
+/// The L8 link for a passage.
+pub fn passage_link(path: &str, anchor: Option<&str>) -> String {
+    match anchor {
+        Some(a) => format!("adrianlm://open?path={}#{}", encode_ref_path(path), a),
+        None => format!("adrianlm://open?path={}", encode_ref_path(path)),
+    }
+}
+
+const PASSAGES_PREAMBLE: &str = "The passages below were found by searching the user's course \"{course}\" for their latest \
+question. Use the ones that answer it and ignore the rest. If none of them answers it, say that the course material \
+does not seem to cover it before answering from general knowledge.\n\
+Cite every passage you use with a Markdown link the user can click: the link text in square brackets, then its \
+cite attribute in parentheses, for example [Matrix rank](adrianlm://open?path=week3/notes.md#matrix-rank). Transcript lines are \
+\"[mm:ss] Speaker: text\"; to point at one moment, write the time as a link with the seconds after #t=, for example \
+[12:30](adrianlm://open?path=<path>#t=750) with <path> copied from the passage, never a bare [12:30]. \
+Only link to passages and sources given here.";
+
+/// The passages as a block of the system message. With no passages it tells
+/// the model the search found nothing.
+pub fn format_passages(course: &str, passages: &[Passage]) -> String {
+    let course = course.replace('"', "'");
+    if passages.is_empty() {
+        return format!(
+            "Searching the user's course \"{course}\" for their latest question found no passages. Say that the course \
+material does not seem to cover it before answering from general knowledge."
+        );
+    }
+    let mut out = PASSAGES_PREAMBLE.replace("{course}", &course);
+    for (i, p) in passages.iter().enumerate() {
+        out.push_str(&format!(
+            "\n\n<passage n=\"{}\" kind=\"{}\" name=\"{}\" path=\"{}\" cite=\"{}\">\n{}\n</passage>",
+            i + 1,
+            p.kind,
+            p.label.replace('"', "'"),
+            encode_ref_path(&p.path),
+            passage_link(&p.path, p.anchor.as_deref()),
+            p.text.trim_end()
+        ));
+    }
+    out
+}
+
 /// Validates refs before any work (counts, sizes).
 pub fn validate_refs(refs: &[ContextRef]) -> Result<(), LlmError> {
     if refs.len() > 32 {
@@ -560,5 +631,35 @@ mod tests {
         .unwrap();
         assert_eq!(r[1], ContextRef::Transcript { media_path: "/w/l.mp4".into(), start_sec: Some(60.0), end_sec: None });
         assert!(serde_json::from_str::<ContextRef>(r#"{"kind":"shell","cmd":"rm"}"#).is_err());
+    }
+
+    #[test]
+    fn passages_block_and_room() {
+        let p = Passage {
+            kind: "note",
+            label: "Álgebra/week 3/notas.md › Rango \"r\"".into(),
+            path: "Álgebra/week 3/notas.md".into(),
+            anchor: Some("rango-r".into()),
+            text: "El rango es…\n\n".into(),
+        };
+        let b = format_passages("Ál\"gebra", std::slice::from_ref(&p));
+        assert!(b.starts_with("The passages below were found by searching the user's course \"Ál'gebra\""));
+        assert!(b.contains(
+            "<passage n=\"1\" kind=\"note\" name=\"Álgebra/week 3/notas.md › Rango 'r'\" path=\"%C3%81lgebra/week%203/notas.md\" \
+cite=\"adrianlm://open?path=%C3%81lgebra/week%203/notas.md#rango-r\">\nEl rango es…\n</passage>"
+        ));
+        assert_eq!(passage_link("a.mp4", None), "adrianlm://open?path=a.mp4");
+        assert!(format_passages("LA", &[]).contains("found no passages"));
+        assert!(estimate_tokens(PASSAGES_PREAMBLE) + 10 < PASSAGES_FRAME_TOKENS);
+
+        // Room: what attachments leave, minus their tags and the passages' frame.
+        let report = ContextReport {
+            available_tokens: 5000,
+            used_tokens: 1000,
+            items: vec![ContextItemReport { used_tokens: 1000, ..Default::default() }, ContextItemReport::default()],
+            ..Default::default()
+        };
+        assert_eq!(room_for_passages(&report), 5000 - 1000 - PER_SOURCE_TOKENS - PASSAGES_FRAME_TOKENS);
+        assert_eq!(room_for_passages(&ContextReport::default()), 0);
     }
 }

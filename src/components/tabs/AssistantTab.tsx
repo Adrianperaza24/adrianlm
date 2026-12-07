@@ -11,8 +11,12 @@ import { chatTabName, defaultChatScope, patchTabConfig } from "../../lib/assista
 import { sameScope, type ChatScope } from "../../lib/chats";
 import { insertIntoNote, useNoteTarget } from "../../store/noteEditorStore";
 import type { SummaryProgress } from "../../lib/llm";
-import { linkTimestamps } from "../../lib/references";
+import { linkBareRefs, linkTimestamps } from "../../lib/references";
 import { useMentions } from "./AssistantMentions";
+import { AssistantCourseBar } from "./AssistantCourseBar";
+import { RefLink } from "../notebook/RefLink";
+import { linkPassageTimes, passageRef, retrievedSummary } from "../../lib/courseSearch";
+import type { StoredRetrieval } from "../../lib/chats";
 
 /**
  * Assistant tab (roadmap L3). All state lives in `assistantStore`, keyed by
@@ -88,11 +92,35 @@ function MessageActions({ content }: { content: string }) {
   );
 }
 
+/** "Retrieved: 8 passages" above a reply (R5): what "Search course" put into the prompt. */
+function RetrievedRow({ r }: { r: StoredRetrieval }) {
+  return (
+    <details className="group text-xs text-muted">
+      <summary className="cursor-pointer select-none list-none hover:text-secondary">
+        <span className="inline-block transition-transform group-open:rotate-90 mr-1">›</span>
+        {retrievedSummary(r)}
+        {r.warning && <span className="ml-1 text-amber-400" title={r.warning}>⚠</span>}
+      </summary>
+      <div className="mt-1 flex flex-col gap-0.5 pl-3 border-l border-subtle">
+        {r.warning && <span className="text-amber-400">{r.warning}</span>}
+        {r.passages.length === 0 && r.mode !== "none" && <span>Nothing in the course matched the question.</span>}
+        {r.passages.map((p, i) => (
+          <span key={`${p.path}#${p.anchor ?? ""}#${i}`} className="truncate" title={p.label}>
+            <span className="mr-1 text-[10px] uppercase tracking-wide">{p.kind === "transcript" ? "▶" : "¶"}</span>
+            <RefLink parsed={passageRef(p)}>{p.label}</RefLink>
+          </span>
+        ))}
+      </div>
+    </details>
+  );
+}
+
 function AssistantMessage({ m }: { m: ChatMsg }) {
   const thinking = m.status === "streaming" && !m.content;
   const p = m.status === "streaming" && !m.content ? m.progress : null;
   return (
     <div className="flex flex-col gap-1.5">
+      {m.retrieved && <RetrievedRow r={m.retrieved} />}
       {m.reasoning && (
         <details className="group text-xs text-muted" open={thinking}>
           <summary className="cursor-pointer select-none list-none hover:text-secondary">
@@ -104,7 +132,10 @@ function AssistantMessage({ m }: { m: ChatMsg }) {
       )}
       {m.content ? (
         <div className="chat-prose notebook-prose select-text">
-          <MarkdownRenderer content={m.source ? linkTimestamps(m.content, m.source) : m.content} references />
+          <MarkdownRenderer
+            content={linkBareRefs(m.source ? linkTimestamps(m.content, m.source) : m.retrieved ? linkPassageTimes(m.content, m.retrieved) : m.content)}
+            references
+          />
         </div>
       ) : (
         m.status === "streaming" &&
@@ -119,7 +150,7 @@ function AssistantMessage({ m }: { m: ChatMsg }) {
             )}
           </div>
         ) : (
-          <span className="text-xs text-muted animate-pulse">Waiting for the model…</span>
+          <span className="text-xs text-muted animate-pulse">{m.note ?? "Waiting for the model…"}</span>
         ))
       )}
       {m.status === "error" && (
@@ -276,6 +307,8 @@ export function AssistantTab({ node }: { node: TabNode }) {
           New
         </button>
       </div>
+
+      <AssistantCourseBar convKey={key} conv={conv} />
 
       {conv.warning && (
         <div className="border-b border-subtle bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-400">{conv.warning}</div>

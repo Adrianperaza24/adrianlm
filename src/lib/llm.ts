@@ -115,10 +115,49 @@ export interface ContextReport {
   overBudget: boolean;
 }
 
+export interface RetrievedPassage {
+  /** Workspace-relative (the media file for transcripts). */
+  path: string;
+  kind: "note" | "transcript";
+  /** L8 fragment: heading slug or `t=<seconds>`. */
+  anchor: string | null;
+  /** "week3/notes.md › Week 3 › Rank" or "week6/lecture.mp4 · 10:00–14:00". */
+  label: string;
+  /** Transcript range in seconds. */
+  start: number | null;
+  end: number | null;
+  tokens: number;
+  similarity: number | null;
+}
+
+/** What "Search course" put into the prompt (R5). */
+export interface Retrieval {
+  course: string;
+  /** `keyword`: the question could not be embedded; `none`: no room left in the context window. */
+  mode: "hybrid" | "keyword" | "none";
+  warning: string | null;
+  tokens: number;
+  budget: number;
+  complete: boolean;
+  stale: string | null;
+  chunksSearched: number;
+  passages: RetrievedPassage[];
+}
+
+/** `llm_chat`'s "Search course" request. */
+export interface RetrievalRequest {
+  /** The course folder (or any path in it). */
+  path: string;
+  k?: number;
+  budget?: number;
+}
+
 export interface ChatStarted {
   model: string;
   warning: string | null;
   context: ContextReport | null;
+  /** Null when "Search course" was off. */
+  retrieval: Retrieval | null;
 }
 
 export function previewContext(providerId: string, contextRefs: ContextRef[], messages: ChatMessage[]): Promise<ContextReport> {
@@ -164,6 +203,8 @@ export interface StreamChatOptions {
   messages: ChatMessage[];
   /** Attachments; Rust turns them into a system message. */
   contextRefs?: ContextRef[];
+  /** Search the course for the last user message and add the passages (R5). */
+  retrieval?: RetrievalRequest | null;
   onDelta: (delta: string, channel: Channel) => void;
 }
 
@@ -277,6 +318,7 @@ export function streamChat(opts: StreamChatOptions): ChatHandle {
       model: opts.model ?? null,
       messages: opts.messages,
       contextRefs: opts.contextRefs?.length ? opts.contextRefs : null,
+      retrieval: opts.retrieval ?? null,
     },
     opts.onDelta,
   );
