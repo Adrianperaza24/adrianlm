@@ -34,6 +34,7 @@
     "@types/prismjs": "^1.26.6",
     "flexlayout-react": "^0.8.0",
     "katex": "^0.18.7",
+    "pdfjs-dist": "^6.5.438",
     "plyr": "^3.8.4",
     "prismjs": "^1.30.0",
     "prosemirror-state": "^1.4.4",
