@@ -4,6 +4,7 @@ mod commands;
 mod course;
 mod file_index;
 mod file_ops;
+mod hf_token;
 mod llm;
 mod media_server;
 mod playback;
@@ -65,6 +66,14 @@ pub fn run() {
                     .expect("Failed to seed default settings.json");
             }
 
+            // Hugging Face token: OS keychain. Older builds kept it in
+            // settings.json; move it before the frontend reads the file.
+            let hf = hf_token::HfTokenState(std::sync::Arc::new(hf_token::HfKeychainStore));
+            if let Err(e) = hf_token::migrate_settings(&settings_path, hf.0.as_ref()) {
+                eprintln!("[hf_token] migration failed, will retry next launch: {e}");
+            }
+            app.manage(hf);
+
             let keybindings_path = app_data_dir.join("keybindings.json");
             if !keybindings_path.exists() {
                 let default_keybindings = include_str!("default_keybindings.json");
@@ -120,6 +129,9 @@ pub fn run() {
             llm::commands::llm_test_connection,
             llm::commands::llm_chat,
             llm::commands::llm_cancel,
+            hf_token::hf_token_status,
+            hf_token::hf_token_set,
+            hf_token::hf_token_clear,
         ])
         .run(tauri::generate_context!())
         .expect("error while running AdrianLM");

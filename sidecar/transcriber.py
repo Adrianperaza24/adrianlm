@@ -195,7 +195,7 @@ def transcribe(file_path: str, model_name: str, language: str | None,
     has_speakers = False
     if diarize:
         if not hf_token:
-            emit({"type": "error", "message": "Diarization requires a HuggingFace token (--hf-token)"})
+            emit({"type": "error", "message": "Diarization requires a HuggingFace token (HF_TOKEN)"})
             sys.exit(1)
         emit({"type": "progress", "stage": "diarizing", "percent": 99})
         from pyannote.audio import Pipeline
@@ -232,7 +232,8 @@ def main():
     parser.add_argument("--model",    default="large-v3-turbo")
     parser.add_argument("--language", default=None)
     parser.add_argument("--diarize",  action="store_true")
-    parser.add_argument("--hf-token", default=None)
+    # The app passes the token in HF_TOKEN (argv is visible to other processes).
+    parser.add_argument("--hf-token", default=os.environ.get("HF_TOKEN") or None)
     args = parser.parse_args()
 
     if not os.path.isfile(args.file):

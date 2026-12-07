@@ -3,6 +3,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useTranscriptionStore } from "../../store/transcriptionStore";
 import { useSettingsStore } from "../../store/settingsStore";
+import { useHfTokenStore } from "../../store/hfTokenStore";
+import { HfTokenField } from "../settings/HfTokenField";
 
 interface PythonProbe {
   pythonPath: string;
@@ -185,7 +187,12 @@ export function StatusBar() {
     if (runningJobs.length === 0) setQueueOpen(false);
   }, [runningJobs.length]);
 
-  const hasToken = settings.hfToken.length > 0;
+  const hfTokenStored = useHfTokenStore((s) => s.hasToken);
+  const loadHfToken = useHfTokenStore((s) => s.load);
+  useEffect(() => {
+    if (hfTokenStored === null) loadHfToken().catch((e) => console.error("[StatusBar] hf_token_status failed:", e));
+  }, [hfTokenStored, loadHfToken]);
+  const hasToken = hfTokenStored === true;
 
   const singleJob = runningJobs.length === 1 ? runningJobs[0] : null;
   const singleProgress = singleJob ? (jobProgress[singleJob] ?? 0) : 0;
@@ -447,19 +454,7 @@ export function StatusBar() {
               </span>
             </label>
 
-            <label className="flex flex-col gap-1">
-              <span className="text-xs text-secondary">HuggingFace token</span>
-              <input
-                type="password"
-                value={settings.hfToken}
-                onChange={(e) => updateSettings({ hfToken: e.target.value })}
-                placeholder="hf_…"
-                className="text-xs bg-surface border border-border-color rounded px-2 py-1.5 text-primary outline-none focus:border-accent placeholder:text-muted/40"
-              />
-              <span className="text-xs text-muted/60">
-                Required only for speaker diarization.
-              </span>
-            </label>
+            <HfTokenField />
 
             <label className="flex items-center justify-between gap-2">
               <div className="flex flex-col gap-0.5">

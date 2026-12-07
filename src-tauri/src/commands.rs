@@ -553,12 +553,12 @@ pub async fn setup_python_env(app: tauri::AppHandle) -> Result<(), String> {
 pub async fn transcribe_file(
     app: tauri::AppHandle,
     state: tauri::State<'_, TranscriptionJobs>,
+    hf_state: tauri::State<'_, crate::hf_token::HfTokenState>,
     ws: Ws<'_>,
     file_path: String,
     model: Option<String>,
     language: Option<String>,
     diarize: Option<bool>,
-    hf_token: Option<String>,
     python_path: Option<String>,
 ) -> Result<(), String> {
     // The sidecar reads this file and writes its .transcription.json next to it,
@@ -572,8 +572,34 @@ pub async fn transcribe_file(
     let do_diarize = diarize.unwrap_or(false);
     let fp = file_path.clone();
     let jobs_arc = state.0.clone();
+    let hf = hf_state.inner().clone();
 
     tauri::async_runtime::spawn(async move {
+        let emit_error = |message: String| {
+            let _ = app.emit("transcription:error", serde_json::json!({
+                "filePath": fp,
+                "message": message,
+            }));
+        };
+
+        // Diarization needs the Hugging Face token: read it from the keychain
+        // here, never from the frontend.
+        let hf_token = if do_diarize {
+            match crate::hf_token::read_for_sidecar(&hf).await {
+                Ok(Some(t)) => Some(t),
+                Ok(None) => {
+                    emit_error("Diarization requires a Hugging Face token. Add one in the transcription settings.".into());
+                    return;
+                }
+                Err(e) => {
+                    emit_error(format!("Could not read the Hugging Face token from the keychain: {e}"));
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+
         let mut cmd = std::process::Command::new(&python);
         // `fp` (frontend string) stays the job key and event id; the sidecar
         // gets the canonical, guarded path.
@@ -589,17 +615,16 @@ pub async fn transcribe_file(
         if do_diarize {
             cmd.arg("--diarize");
         }
+        // Environment, not argv: argv is visible to other local processes.
+        cmd.env_remove("HF_TOKEN");
         if let Some(token) = &hf_token {
-            cmd.arg("--hf-token").arg(token);
+            cmd.env("HF_TOKEN", token);
         }
 
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
-                let _ = app.emit("transcription:error", serde_json::json!({
-                    "filePath": fp,
-                    "message": format!("Failed to spawn transcriber: {}", e)
-                }));
+                emit_error(format!("Failed to spawn transcriber: {}", e));
                 return;
             }
         };
