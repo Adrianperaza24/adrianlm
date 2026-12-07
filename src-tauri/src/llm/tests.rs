@@ -5,6 +5,7 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
+use super::anthropic::{Anthropic, AnthropicDecoder};
 use super::commands::{is_local, validate_request_id};
 use super::config::{self, ProviderConfig, ProviderKind};
 use super::lines::LineBuffer;
@@ -212,6 +213,108 @@ fn openai_models_and_body() {
     let b = p.chat_body(&ChatRequest { max_tokens: Some(512), think: Some(false), ..req("m") });
     assert_eq!(b["max_tokens"], 512);
     assert!(b.get("think").is_none(), "think is Ollama-only");
+}
+
+// --- Anthropic Messages (L6) ------------------------------------------------
+
+const ANTHROPIC_STREAM: &str = concat!(
+    "event: message_start\n",
+    "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":12,\"output_tokens\":1}}}\n\n",
+    "event: content_block_start\n",
+    "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+    "event: content_block_delta\n",
+    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"hm\"}}\n\n",
+    "event: content_block_delta\n",
+    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"abc\"}}\n\n",
+    "event: content_block_stop\n",
+    "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+    "event: ping\n",
+    "data: {\"type\":\"ping\"}\r\n\r\n",
+    "event: content_block_delta\n",
+    "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi \"}}\n\n",
+    "event: content_block_delta\n",
+    "data:{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"thére\"}}\n\n",
+    "event: message_delta\n",
+    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":7}}\n\n",
+    "event: message_stop\n",
+    "data: {\"type\":\"message_stop\"}\n\n",
+);
+
+#[test]
+fn anthropic_byte_by_byte() {
+    let bytes = ANTHROPIC_STREAM.as_bytes();
+    let chunks: Vec<&[u8]> = bytes.chunks(1).collect();
+    let ev = feed_all(&mut AnthropicDecoder::default(), &chunks).unwrap();
+    assert_eq!(text_of(&ev), "Hi thére");
+    assert_eq!(reasoning_of(&ev), "hm");
+    assert_eq!(
+        ev.last().unwrap(),
+        &StreamEvent::Done {
+            finish_reason: Some("end_turn".into()),
+            usage: Some(Usage { input_tokens: Some(12), output_tokens: Some(7) }),
+        }
+    );
+}
+
+#[test]
+fn anthropic_error_event_and_cut_off() {
+    let r = feed_all(
+        &mut AnthropicDecoder::default(),
+        &[b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n"],
+    );
+    assert_eq!(r, Err(LlmError::Api { status: None, message: "Overloaded".into() }));
+    // No message_stop: no Done (stream_chat reports it as cut off).
+    let ev = feed_all(
+        &mut AnthropicDecoder::default(),
+        &[b"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"x\"}}\n\n"],
+    )
+    .unwrap();
+    assert!(!ev.iter().any(|e| matches!(e, StreamEvent::Done { .. })));
+}
+
+#[test]
+fn anthropic_body_hoists_system_and_merges_turns() {
+    let p = Anthropic::new("https://api.anthropic.com/v1", None);
+    let msg = |role, c: &str| ChatMessage { role, content: c.into() };
+    let r = ChatRequest {
+        model: "claude-x".into(),
+        messages: vec![
+            msg(Role::System, "Context A"),
+            msg(Role::User, "q1"),
+            msg(Role::Assistant, " "),
+            msg(Role::User, "q2"),
+            msg(Role::System, "Context B"),
+            msg(Role::Assistant, "a"),
+        ],
+        ..Default::default()
+    };
+    let b = p.chat_body(&r);
+    assert_eq!(b["system"], "Context A\n\nContext B");
+    assert_eq!(
+        b["messages"],
+        serde_json::json!([{"role":"user","content":"q1\n\nq2"},{"role":"assistant","content":"a"}])
+    );
+    assert_eq!(b["max_tokens"], super::anthropic::DEFAULT_MAX_TOKENS);
+    assert_eq!(b["stream"], true);
+    assert!(p.chat_body(&req("m")).get("system").is_none());
+    let capped = p.chat_body(&ChatRequest { max_tokens: Some(512), think: Some(false), ..req("m") });
+    assert_eq!(capped["max_tokens"], 512);
+    assert!(capped.get("think").is_none() && capped.get("thinking").is_none());
+
+    assert_eq!(
+        p.parse_models(br#"{"data":[{"type":"model","id":"claude-b"},{"type":"model","id":"claude-a"}],"has_more":false}"#).unwrap(),
+        vec!["claude-b", "claude-a"]
+    );
+
+    // Config wire name, and the adapter the registry builds for it.
+    assert_eq!(serde_json::to_value(ProviderKind::Anthropic).unwrap(), "anthropic");
+    let mut c = cfg("https://api.anthropic.com/v1");
+    c.kind = serde_json::from_value(serde_json::json!("anthropic")).unwrap();
+    config::validate(&c).unwrap();
+    let built = provider_for(&c, Some("k".into()));
+    let rq = built.chat_request(&build_client(), &req("m")).build().unwrap();
+    assert_eq!(rq.url().as_str(), "https://api.anthropic.com/v1/messages");
+    assert_eq!(rq.headers()["x-api-key"], "k");
 }
 
 #[test]
@@ -461,6 +564,80 @@ async fn openai_stream_sends_bearer_and_decodes() {
     let (request, _) = rx.await.unwrap();
     assert!(request.starts_with("POST /v1/chat/completions "), "{request}");
     assert!(request.to_ascii_lowercase().contains("authorization: bearer sk-test"));
+}
+
+#[tokio::test]
+async fn anthropic_stream_sends_key_headers_and_decodes() {
+    let (base, rx) = mock_server(OK_SSE, vec![ANTHROPIC_STREAM.to_string()], Duration::ZERO).await;
+    let p = Anthropic::new(&format!("{base}/v1/"), Some("sk-ant-test".into()));
+    let mut text = String::new();
+    let mut reasoning = String::new();
+    let out = stream_chat(&build_client(), &p, &req("m"), &CancellationToken::new(), |ch, d| match ch {
+        Channel::Content => text.push_str(d),
+        Channel::Reasoning => reasoning.push_str(d),
+    })
+    .await
+    .unwrap();
+    assert_eq!((text.as_str(), reasoning.as_str()), ("Hi thére", "hm"));
+    assert_eq!(out.usage, Some(Usage { input_tokens: Some(12), output_tokens: Some(7) }));
+    let (request, _) = rx.await.unwrap();
+    let lower = request.to_ascii_lowercase();
+    assert!(request.starts_with("POST /v1/messages "), "{request}");
+    assert!(lower.contains("x-api-key: sk-ant-test"));
+    assert!(lower.contains("anthropic-version: 2023-06-01"));
+    assert!(!lower.contains("authorization:"), "key only in x-api-key");
+}
+
+#[tokio::test]
+async fn anthropic_cancel_mid_stream_and_http_error() {
+    let mut parts = vec!["event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1}}}\n\n".to_string()];
+    parts.extend((0..200).map(|i| {
+        format!("event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"t{i} \"}}}}\n\n")
+    }));
+    let (base, rx) = mock_server(OK_SSE, parts, Duration::from_millis(20)).await;
+    let p = Anthropic::new(&format!("{base}/v1"), Some("k".into()));
+    let cancel = CancellationToken::new();
+    let c2 = cancel.clone();
+    let mut n = 0;
+    let out = tokio::time::timeout(
+        Duration::from_secs(5),
+        stream_chat(&build_client(), &p, &req("m"), &cancel, |_, _| {
+            n += 1;
+            if n == 3 {
+                c2.cancel();
+            }
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(out.cancelled && n < 10);
+    assert!(tokio::time::timeout(Duration::from_secs(5), rx).await.unwrap().unwrap().1);
+
+    let head = "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\"message\":\"invalid x-api-key\"}}";
+    let (base, _rx) = mock_server(head, vec![], Duration::ZERO).await;
+    let err = stream_chat(&build_client(), &Anthropic::new(&format!("{base}/v1"), Some("bad".into())), &req("m"), &CancellationToken::new(), |_, _| {})
+        .await
+        .unwrap_err();
+    assert_eq!(err, LlmError::Api { status: Some(401), message: "invalid x-api-key".into() });
+}
+
+#[tokio::test]
+async fn anthropic_list_models_and_truncated_stream() {
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"data\":[{\"id\":\"claude-b\"},{\"id\":\"claude-a\"}],\"has_more\":false}";
+    let (base, rx) = mock_server(head, vec![], Duration::ZERO).await;
+    let models = list_models(&build_client(), &Anthropic::new(&format!("{base}/v1"), Some("k".into()))).await.unwrap();
+    assert_eq!(models, vec!["claude-a", "claude-b"]);
+    let (request, _) = rx.await.unwrap();
+    assert!(request.starts_with("GET /v1/models?limit=1000 "), "{request}");
+    assert!(request.to_ascii_lowercase().contains("x-api-key: k"));
+
+    let parts = vec!["event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"a\"}}\n\n".to_string()];
+    let (base, _rx) = mock_server(OK_SSE, parts, Duration::ZERO).await;
+    let err = stream_chat(&build_client(), &Anthropic::new(&format!("{base}/v1"), None), &req("m"), &CancellationToken::new(), |_, _| {})
+        .await
+        .unwrap_err();
+    assert!(matches!(err, LlmError::Protocol(_)), "{err:?}");
 }
 
 #[tokio::test]
@@ -735,4 +912,41 @@ async fn live_ollama_summarizes_long_transcript() {
     .unwrap();
     println!("--- {:.1}s, {:?}, no_think fallback: {}\n{summary}", start.elapsed().as_secs_f32(), out, c.no_think);
     assert!(!out.cancelled && summary.trim_start().starts_with("## Summary"), "{summary}");
+}
+
+/// L6 live check against the real API. Needs a key in the environment
+/// (never in a file): `ANTHROPIC_API_KEY=… LLM_TEST_ANTHROPIC_MODEL=claude-haiku-5-5
+/// cargo test --lib live_anthropic -- --ignored --nocapture`
+#[tokio::test]
+#[ignore]
+async fn live_anthropic_stream_cancel_and_models() {
+    let key = std::env::var("ANTHROPIC_API_KEY").expect("set ANTHROPIC_API_KEY");
+    let model = std::env::var("LLM_TEST_ANTHROPIC_MODEL").unwrap_or_else(|_| "claude-haiku-5-5".into());
+    let client = build_client();
+    let p = Anthropic::new("https://api.anthropic.com/v1", Some(key));
+    let models = list_models(&client, &p).await.expect("model list");
+    println!("{} models, e.g. {:?}", models.len(), models.iter().take(5).collect::<Vec<_>>());
+    assert!(models.contains(&model), "{model} not in {models:?}");
+
+    let mut text = String::new();
+    let out = stream_chat(&client, &p, &req_with(&model, "Reply with exactly: ok"), &CancellationToken::new(), |_, d| {
+        text.push_str(d)
+    })
+    .await
+    .unwrap();
+    println!("reply: {text:?} {out:?}");
+    assert!(!text.is_empty() && !out.cancelled && out.usage.is_some());
+
+    let cancel = CancellationToken::new();
+    let c2 = cancel.clone();
+    let mut chunks = 0;
+    let out = stream_chat(&client, &p, &req_with(&model, "Count from 1 to 300, one number per line."), &cancel, |_, _| {
+        chunks += 1;
+        if chunks == 3 {
+            c2.cancel();
+        }
+    })
+    .await
+    .unwrap();
+    assert!(out.cancelled && chunks < 20);
 }

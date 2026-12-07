@@ -8,7 +8,7 @@
 use reqwest::{Client, RequestBuilder};
 use serde_json::{json, Value};
 
-use super::lines::LineBuffer;
+use super::sse::SseParser;
 use super::{join_url, ChatRequest, LlmError, Provider, StreamDecoder, StreamEvent, Usage};
 
 pub struct OpenAiCompatible {
@@ -74,43 +74,20 @@ impl Provider for OpenAiCompatible {
     }
 }
 
-/// SSE framing (lines → events) plus the Chat Completions chunk format.
+/// Chat Completions chunks over SSE.
 #[derive(Default)]
 pub struct SseDecoder {
-    lines: LineBuffer,
-    /// `data:` lines of the event being assembled.
-    data: Vec<String>,
+    sse: SseParser,
     finish_reason: Option<String>,
     usage: Option<Usage>,
     done: bool,
 }
 
 impl SseDecoder {
-    fn line(&mut self, line: &str, out: &mut Vec<StreamEvent>) -> Result<(), LlmError> {
-        if line.is_empty() {
-            return self.dispatch(out);
-        }
-        if line.starts_with(':') {
-            return Ok(()); // comment / keep-alive
-        }
-        let (field, value) = match line.split_once(':') {
-            Some((f, v)) => (f, v.strip_prefix(' ').unwrap_or(v)),
-            None => (line, ""),
-        };
-        if field == "data" {
-            self.data.push(value.to_string());
-        }
-        // `event`, `id`, `retry`: not used by Chat Completions.
-        Ok(())
-    }
-
-    fn dispatch(&mut self, out: &mut Vec<StreamEvent>) -> Result<(), LlmError> {
-        if self.data.is_empty() || self.done {
-            self.data.clear();
+    fn event(&mut self, data: &str, out: &mut Vec<StreamEvent>) -> Result<(), LlmError> {
+        if self.done {
             return Ok(());
         }
-        let data = self.data.join("\n");
-        self.data.clear();
         if data.trim() == "[DONE]" {
             self.done = true;
             out.push(StreamEvent::Done {
@@ -119,7 +96,7 @@ impl SseDecoder {
             });
             return Ok(());
         }
-        let v: Value = serde_json::from_str(&data)
+        let v: Value = serde_json::from_str(data)
             .map_err(|e| LlmError::Protocol(format!("invalid event data: {e}")))?;
         if let Some(msg) = super::error_message_from_json(&v) {
             return Err(LlmError::Api { status: None, message: msg });
@@ -154,18 +131,17 @@ impl SseDecoder {
 impl StreamDecoder for SseDecoder {
     fn feed(&mut self, bytes: &[u8]) -> Result<Vec<StreamEvent>, LlmError> {
         let mut out = Vec::new();
-        for line in self.lines.push(bytes)? {
-            self.line(&line, &mut out)?;
+        for ev in self.sse.feed(bytes)? {
+            self.event(&ev.data, &mut out)?;
         }
         Ok(out)
     }
 
     fn finish(&mut self) -> Result<Vec<StreamEvent>, LlmError> {
         let mut out = Vec::new();
-        if let Some(rest) = self.lines.take_rest()? {
-            self.line(&rest, &mut out)?;
+        for ev in self.sse.finish()? {
+            self.event(&ev.data, &mut out)?;
         }
-        self.dispatch(&mut out)?;
         // Some servers close without `[DONE]` after a final chunk that carries
         // finish_reason; accept that as a normal end.
         if !self.done && self.finish_reason.is_some() {

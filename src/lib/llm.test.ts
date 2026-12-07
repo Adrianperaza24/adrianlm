@@ -16,7 +16,7 @@ function emit(name: string, payload: unknown) {
   listeners.get(name)?.forEach((h) => h({ payload }));
 }
 
-const { streamChat, summarizeTranscript, listModels, testConnection, saveProvider, deleteProvider, wouldClearKey, urlOrigin } = await import("./llm");
+const { streamChat, summarizeTranscript, listModels, testConnection, saveProvider, deleteProvider, wouldClearKey, urlOrigin, PROVIDER_PRESETS } = await import("./llm");
 const { useLlmProviderStore } = await import("../store/llmProviderStore");
 
 beforeEach(() => listeners.clear());
@@ -125,6 +125,16 @@ describe("provider settings (L2)", () => {
     await deleteProvider("p-1");
     expect(callsTo("llm_save_provider")).toEqual([{ input, apiKey: { action: "set", value: "sk" } }]);
     expect(callsTo("llm_delete_provider")).toEqual([{ providerId: "p-1" }]);
+  });
+
+  it("offers an Anthropic preset that needs a key (L6)", () => {
+    expect(PROVIDER_PRESETS.find((p) => p.kind === "anthropic")).toEqual({
+      name: "Anthropic",
+      kind: "anthropic",
+      baseUrl: "https://api.anthropic.com/v1",
+      numCtx: 200000,
+      needsKey: true,
+    });
   });
 
   it("warns before an origin change would drop the stored key", () => {

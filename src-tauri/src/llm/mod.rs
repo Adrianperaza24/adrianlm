@@ -6,18 +6,21 @@
 //! [`stream_chat`] and [`list_models`], shared by every provider.
 //!
 //! Adapters: [`ollama::OllamaNative`] (`/api/chat`, sets `num_ctx`; default
-//! for Ollama) and [`openai::OpenAiCompatible`] (`/chat/completions`; LM
-//! Studio, llama.cpp server, OpenAI, OpenRouter, Groq). Anthropic is L6.
+//! for Ollama), [`openai::OpenAiCompatible`] (`/chat/completions`; LM
+//! Studio, llama.cpp server, OpenAI, OpenRouter, Groq) and
+//! [`anthropic::Anthropic`] (`/messages`, L6).
 //!
 //! Provider configs are Rust-owned (`appDataDir/llm_providers.json`, see
 //! [`config`], written only by [`registry`]), not part of the frontend-written
 //! `settings.json`: the base URL decides where prompts and API keys are sent.
 //! API keys are in the OS keychain ([`secrets`]) and never reach the frontend.
 
+pub mod anthropic;
 pub mod commands;
 pub mod config;
 pub mod context;
 mod lines;
+mod sse;
 pub mod ollama;
 pub mod openai;
 pub mod registry;
@@ -179,6 +182,7 @@ pub fn provider_for(cfg: &ProviderConfig, api_key: Option<String>) -> Box<dyn Pr
         ProviderKind::OpenAiCompatible => {
             Box::new(openai::OpenAiCompatible::new(&cfg.base_url, api_key))
         }
+        ProviderKind::Anthropic => Box::new(anthropic::Anthropic::new(&cfg.base_url, api_key)),
     }
 }
 

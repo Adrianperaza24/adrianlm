@@ -6,7 +6,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
  * (`src-tauri/src/llm/`); this module only wraps the commands and events.
  */
 
-export type ProviderKind = "ollama_native" | "openai_compatible";
+export type ProviderKind = "ollama_native" | "openai_compatible" | "anthropic";
 
 export interface ProviderConfig {
   id: string;
@@ -53,6 +53,7 @@ export const PROVIDER_PRESETS: ProviderPreset[] = [
   { name: "LM Studio", kind: "openai_compatible", baseUrl: "http://127.0.0.1:1234/v1", numCtx: null, needsKey: false },
   { name: "llama.cpp server", kind: "openai_compatible", baseUrl: "http://127.0.0.1:8080/v1", numCtx: null, needsKey: false },
   { name: "OpenAI", kind: "openai_compatible", baseUrl: "https://api.openai.com/v1", numCtx: null, needsKey: true },
+  { name: "Anthropic", kind: "anthropic", baseUrl: "https://api.anthropic.com/v1", numCtx: 200000, needsKey: true },
   { name: "OpenRouter", kind: "openai_compatible", baseUrl: "https://openrouter.ai/api/v1", numCtx: null, needsKey: true },
   { name: "Groq", kind: "openai_compatible", baseUrl: "https://api.groq.com/openai/v1", numCtx: null, needsKey: true },
   { name: "Custom (OpenAI-compatible)", kind: "openai_compatible", baseUrl: "", numCtx: null, needsKey: false },
