@@ -9,6 +9,7 @@ import { useFileSystemStore } from "./store/fileSystemStore";
 import { useFloatingPanelStore } from "./store/floatingPanelStore";
 import { useActivityViewStore } from "./store/activityViewStore";
 import { useLlmProviderStore } from "./store/llmProviderStore";
+import { newConversationId } from "./store/assistantStore";
 import { registerCommand, executeCommand } from "./commands/commandRegistry";
 import { useCommands } from "./hooks/useCommands";
 import { LayoutEngine } from "./components/layout/LayoutEngine";
@@ -29,6 +30,7 @@ async function setupNativeMenu() {
             await MenuItem.new({ text: "New Tab", accelerator: "CmdOrCtrl+N", action: () => executeCommand("layout.newTab") }),
             await MenuItem.new({ text: "Close Tab", accelerator: "CmdOrCtrl+W", action: () => executeCommand("layout.closeActiveTab") }),
             await PredefinedMenuItem.new({ item: "Separator" }),
+            await MenuItem.new({ text: "New Assistant Chat", accelerator: "CmdOrCtrl+Shift+L", action: () => executeCommand("assistant.new") }),
             await MenuItem.new({ text: "AI Providers…", action: () => executeCommand("settings.aiProviders") }),
             await PredefinedMenuItem.new({ item: "Separator" }),
             await PredefinedMenuItem.new({ item: "Quit" }),
@@ -96,6 +98,23 @@ function registerCommandHandlers() {
 
   registerCommand("layout.resetLayout", () => {
     useLayoutStore.getState().resetLayout();
+  });
+
+  // Assistant tab (L3): new conversation in the active tabset.
+  registerCommand("assistant.new", () => {
+    const { model, persistLayout } = useLayoutStore.getState();
+    if (!model) return;
+    const tabset = model.getActiveTabset() ?? model.getFirstTabSet();
+    if (!tabset) return;
+    model.doAction(
+      Actions.addNode(
+        { type: "tab", name: "Assistant", component: "assistant", config: { conversationId: newConversationId() } },
+        tabset.getId(),
+        DockLocation.CENTER,
+        -1,
+      ),
+    );
+    persistLayout();
   });
 
   // AI provider settings (L2).

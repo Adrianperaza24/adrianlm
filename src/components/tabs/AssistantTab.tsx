@@ -1,0 +1,246 @@
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import type { TabNode } from "flexlayout-react";
+import { MarkdownRenderer } from "../notebook/MarkdownRenderer";
+import { conversationKey, useAssistantStore, type ChatMsg } from "../../store/assistantStore";
+import { useLlmProviderStore } from "../../store/llmProviderStore";
+import { listModels } from "../../lib/llm";
+import { executeCommand } from "../../commands/commandRegistry";
+
+/**
+ * Assistant tab (roadmap L3). All state lives in `assistantStore`, keyed by
+ * the tab's conversation id, so moving the tab does not lose the chat.
+ */
+
+const selectClass =
+  "min-w-0 px-2 py-1 bg-hover border border-subtle rounded text-xs text-primary focus:outline-none focus:border-accent";
+
+function formatUsage(m: ChatMsg): string | null {
+  const parts: string[] = [];
+  if (m.model) parts.push(m.model);
+  if (m.usage?.outputTokens != null) parts.push(`${m.usage.outputTokens} tokens`);
+  if (m.status === "cancelled") parts.push("stopped");
+  return parts.length ? parts.join(" · ") : null;
+}
+
+function AssistantMessage({ m }: { m: ChatMsg }) {
+  const thinking = m.status === "streaming" && !m.content;
+  return (
+    <div className="flex flex-col gap-1.5">
+      {m.reasoning && (
+        <details className="group text-xs text-muted" open={thinking}>
+          <summary className="cursor-pointer select-none list-none hover:text-secondary">
+            <span className="inline-block transition-transform group-open:rotate-90 mr-1">›</span>
+            {thinking ? "Thinking…" : "Reasoning"}
+          </summary>
+          <div className="mt-1 pl-3 border-l border-subtle whitespace-pre-wrap leading-relaxed">{m.reasoning}</div>
+        </details>
+      )}
+      {m.content ? (
+        <div className="chat-prose notebook-prose select-text">
+          <MarkdownRenderer content={m.content} />
+        </div>
+      ) : (
+        m.status === "streaming" && !m.reasoning && <span className="text-xs text-muted animate-pulse">Waiting for the model…</span>
+      )}
+      {m.status === "error" && (
+        <p role="alert" className="text-xs text-red-400 break-words">{m.error}</p>
+      )}
+      {m.status !== "streaming" && formatUsage(m) && (
+        <span className="text-[11px] text-muted">{formatUsage(m)}</span>
+      )}
+    </div>
+  );
+}
+
+export function AssistantTab({ node }: { node: TabNode }) {
+  const key = conversationKey(node);
+  const conv = useAssistantStore((s) => s.conversations[key]);
+  const { ensure, setProvider, setModel, send, stop, clear } = useAssistantStore();
+  const { providers, loaded, load } = useLlmProviderStore();
+
+  const [draft, setDraft] = useState("");
+  const [models, setModels] = useState<string[]>([]);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const stickToBottom = useRef(true);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => {
+    if (!loaded) void load().catch(() => {});
+  }, [loaded, load]);
+
+  // Create after providers are known, so the default provider is filled in.
+  useEffect(() => {
+    if (loaded) ensure(key);
+  }, [loaded, key, ensure]);
+
+  // A conversation created before any provider existed: adopt the first one.
+  useEffect(() => {
+    if (conv && !conv.providerId && providers.length) setProvider(key, (providers.find((p) => p.defaultModel) ?? providers[0]).id);
+  }, [conv, providers, key, setProvider]);
+
+  const providerId = conv?.providerId ?? null;
+  useEffect(() => {
+    setModels([]);
+    if (!providerId) return;
+    let live = true;
+    listModels(providerId)
+      .then((m) => live && setModels(m))
+      .catch(() => {}); // unreachable provider: free text still works
+    return () => {
+      live = false;
+    };
+  }, [providerId]);
+
+  const messages = conv?.messages ?? [];
+  const last = messages[messages.length - 1];
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (el && stickToBottom.current) el.scrollTop = el.scrollHeight;
+  }, [messages.length, last?.content, last?.reasoning, last?.status]);
+
+  const streaming = !!conv?.requestId;
+
+  const submit = () => {
+    if (!conv || streaming || !draft.trim()) return;
+    stickToBottom.current = true;
+    send(key, draft);
+    setDraft("");
+  };
+
+  if (!loaded || !conv) {
+    return <div className="flex h-full items-center justify-center text-xs text-muted bg-surface">Loading…</div>;
+  }
+
+  return (
+    <div className="flex h-full flex-col bg-surface text-primary">
+      {/* Header: provider + model */}
+      <div className="flex items-center gap-1.5 border-b border-subtle px-2 py-1.5">
+        <select
+          aria-label="Provider"
+          className={`${selectClass} max-w-[40%]`}
+          value={providerId ?? ""}
+          disabled={streaming || providers.length === 0}
+          onChange={(e) => setProvider(key, e.target.value)}
+        >
+          {providers.length === 0 && <option value="">No providers</option>}
+          {providers.map((p) => (
+            <option key={p.id} value={p.id}>{p.label}</option>
+          ))}
+        </select>
+        <input
+          aria-label="Model"
+          className={`${selectClass} flex-1`}
+          list={`assistant-models-${key}`}
+          placeholder="Model"
+          spellCheck={false}
+          disabled={streaming}
+          value={conv.model ?? ""}
+          onChange={(e) => setModel(key, e.target.value)}
+        />
+        <datalist id={`assistant-models-${key}`}>
+          {models.map((m) => (
+            <option key={m} value={m} />
+          ))}
+        </datalist>
+        <button
+          type="button"
+          title="New chat"
+          className="shrink-0 rounded px-1.5 py-1 text-xs text-secondary hover:bg-hover hover:text-primary disabled:opacity-40"
+          disabled={messages.length === 0}
+          onClick={() => clear(key)}
+        >
+          New
+        </button>
+      </div>
+
+      {conv.warning && (
+        <div className="border-b border-subtle bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-400">{conv.warning}</div>
+      )}
+
+      {/* Messages */}
+      <div
+        ref={scrollRef}
+        className="flex-1 overflow-y-auto px-3 py-3"
+        onScroll={(e) => {
+          const el = e.currentTarget;
+          stickToBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+        }}
+      >
+        {messages.length === 0 ? (
+          <div className="flex h-full flex-col items-center justify-center gap-2 text-center text-xs text-muted">
+            {providers.length === 0 ? (
+              <>
+                <span>No AI provider configured.</span>
+                <button
+                  type="button"
+                  className="rounded border border-subtle px-2.5 py-1 text-secondary hover:bg-hover hover:text-primary"
+                  onClick={() => executeCommand("settings.aiProviders")}
+                >
+                  Add a provider
+                </button>
+              </>
+            ) : (
+              <span>Ask anything. Enter sends, Shift+Enter adds a line.</span>
+            )}
+          </div>
+        ) : (
+          <div className="flex flex-col gap-4">
+            {messages.map((m) =>
+              m.role === "user" ? (
+                <div key={m.id} className="self-end max-w-[85%] rounded-lg bg-hover px-3 py-2 text-[13px] whitespace-pre-wrap break-words select-text">
+                  {m.content}
+                </div>
+              ) : (
+                <AssistantMessage key={m.id} m={m} />
+              ),
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Composer */}
+      <form
+        className="border-t border-subtle p-2"
+        onSubmit={(e) => {
+          e.preventDefault();
+          submit();
+        }}
+      >
+        <div className="flex items-end gap-2 rounded border border-subtle bg-hover px-2 py-1.5 focus-within:border-accent">
+          <textarea
+            ref={inputRef}
+            aria-label="Message"
+            rows={Math.min(8, Math.max(1, draft.split("\n").length))}
+            className="flex-1 resize-none bg-transparent text-[13px] text-primary placeholder:text-muted focus:outline-none"
+            placeholder={conv.providerId ? "Message the assistant" : "Add a provider first"}
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                submit();
+              }
+            }}
+          />
+          {streaming ? (
+            <button
+              type="button"
+              className="shrink-0 rounded border border-subtle px-2.5 py-1 text-xs text-primary hover:bg-surface"
+              onClick={() => stop(key)}
+            >
+              Stop
+            </button>
+          ) : (
+            <button
+              type="submit"
+              disabled={!draft.trim() || !conv.providerId}
+              className="shrink-0 rounded bg-accent px-2.5 py-1 text-xs font-medium text-white hover:bg-accent/85 disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              Send
+            </button>
+          )}
+        </div>
+      </form>
+    </div>
+  );
+}

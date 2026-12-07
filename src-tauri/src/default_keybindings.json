@@ -2,5 +2,6 @@
   { "key": "ctrl+n", "mac": "cmd+n", "command": "layout.newTab" },
   { "key": "ctrl+w", "mac": "cmd+w", "command": "layout.closeActiveTab" },
   { "key": "ctrl+b", "mac": "cmd+b", "command": "layout.toggleSidebar" },
-  { "key": "ctrl+p", "mac": "cmd+p", "command": "search.files" }
+  { "key": "ctrl+p", "mac": "cmd+p", "command": "search.files" },
+  { "key": "ctrl+shift+l", "mac": "cmd+shift+l", "command": "assistant.new" }
 ]

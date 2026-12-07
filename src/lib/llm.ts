@@ -125,12 +125,15 @@ export function cancelChat(requestId: string): Promise<boolean> {
   return invoke<boolean>("llm_cancel", { requestId });
 }
 
+/** `content` is the answer; `reasoning` is a thinking model's reasoning. */
+export type Channel = "content" | "reasoning";
+
 export interface StreamChatOptions {
   providerId: string;
   /** Omit to use the provider's default model. */
   model?: string;
   messages: ChatMessage[];
-  onDelta: (delta: string) => void;
+  onDelta: (delta: string, channel: Channel) => void;
 }
 
 export interface ChatHandle {
@@ -142,7 +145,7 @@ export interface ChatHandle {
   cancel: () => Promise<boolean>;
 }
 
-interface ChunkPayload { requestId: string; delta: string }
+interface ChunkPayload { requestId: string; delta: string; channel?: Channel }
 interface DonePayload extends ChatOutcome { requestId: string }
 interface ErrorPayload { requestId: string; message: string }
 
@@ -169,7 +172,7 @@ export function streamChat(opts: StreamChatOptions): ChatHandle {
   const started = (async () => {
     unlisteners.push(
       await listen<ChunkPayload>("llm:chunk", (e) => {
-        if (e.payload.requestId === requestId) opts.onDelta(e.payload.delta);
+        if (e.payload.requestId === requestId) opts.onDelta(e.payload.delta, e.payload.channel ?? "content");
       }),
       await listen<DonePayload>("llm:done", (e) => {
         if (e.payload.requestId !== requestId) return;

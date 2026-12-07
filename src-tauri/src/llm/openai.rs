@@ -121,6 +121,13 @@ impl SseDecoder {
             return Err(LlmError::Api { status: None, message: msg });
         }
         if let Some(choice) = v.pointer("/choices/0") {
+            let reasoning = choice
+                .pointer("/delta/reasoning_content")
+                .or_else(|| choice.pointer("/delta/reasoning"))
+                .and_then(Value::as_str);
+            if let Some(text) = reasoning.filter(|t| !t.is_empty()) {
+                out.push(StreamEvent::Reasoning(text.to_string()));
+            }
             if let Some(text) = choice.pointer("/delta/content").and_then(Value::as_str) {
                 if !text.is_empty() {
                     out.push(StreamEvent::Delta(text.to_string()));

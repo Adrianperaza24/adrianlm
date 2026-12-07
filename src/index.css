@@ -639,3 +639,19 @@ body,
 .flexlayout__tab_button_overflow:hover {
   color: var(--text-primary);
 }
+
+/* ─── Assistant replies (L3): notebook prose at chat density ─────────────── */
+
+.chat-prose.notebook-prose {
+  font-size: 0.8125rem;
+  line-height: 1.6;
+}
+.chat-prose.notebook-prose > :first-child { margin-top: 0; }
+.chat-prose.notebook-prose > :last-child { margin-bottom: 0; }
+.chat-prose.notebook-prose h1 { font-size: 1.25rem; margin-top: 1em; }
+.chat-prose.notebook-prose h2 { font-size: 1.1rem; margin-top: 1em; }
+.chat-prose.notebook-prose h3 { font-size: 1rem; margin-top: 0.9em; }
+.chat-prose.notebook-prose pre { font-size: 0.75rem; }
+/* Tailwind's preflight removes list markers. */
+.chat-prose.notebook-prose ul { list-style: disc; }
+.chat-prose.notebook-prose ol { list-style: decimal; }

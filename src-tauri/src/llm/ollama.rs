@@ -80,6 +80,11 @@ impl NdjsonDecoder {
         if let Some(msg) = super::error_message_from_json(&v) {
             return Err(LlmError::Api { status: None, message: msg });
         }
+        if let Some(text) = v.pointer("/message/thinking").and_then(Value::as_str) {
+            if !text.is_empty() {
+                out.push(StreamEvent::Reasoning(text.to_string()));
+            }
+        }
         if let Some(text) = v.pointer("/message/content").and_then(Value::as_str) {
             if !text.is_empty() {
                 out.push(StreamEvent::Delta(text.to_string()));

@@ -35,6 +35,7 @@ export const COMPONENT_PANEL_AFFINITY: Record<string, PanelType> = {
   excalidraw:  "notebook",
   blank:       "any",
   sidebar:     "any",
+  assistant:   "any",
   activity:    "any",
 };
 

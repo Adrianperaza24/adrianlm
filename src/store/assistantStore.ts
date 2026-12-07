@@ -1,0 +1,202 @@
+import { create } from "zustand";
+import type { TabNode } from "flexlayout-react";
+import { streamChat, type Channel, type ChatMessage, type Usage } from "../lib/llm";
+import { useLlmProviderStore } from "./llmProviderStore";
+
+/**
+ * Assistant conversations (roadmap L3), kept outside the tab component so a
+ * conversation, including a stream in progress, survives the tab being
+ * moved, popped out or docked back (FlexLayout remounts the component).
+ * In memory only; persistence per course is L7.
+ */
+
+export type MsgStatus = "streaming" | "done" | "cancelled" | "error";
+
+export interface ChatMsg {
+  id: string;
+  role: "user" | "assistant";
+  content: string;
+  /** Thinking-model reasoning, shown collapsed. */
+  reasoning: string;
+  status: MsgStatus;
+  error?: string;
+  model?: string;
+  usage?: Usage | null;
+}
+
+export interface Conversation {
+  providerId: string | null;
+  model: string | null;
+  messages: ChatMsg[];
+  /** Set while a reply streams. */
+  requestId: string | null;
+  /** Non-blocking warning from the last request (e.g. transcription running). */
+  warning: string | null;
+}
+
+/** Tab → conversation key: the tab's `conversationId` config, else its node id. */
+export function conversationKey(node: Pick<TabNode, "getConfig" | "getId">): string {
+  const id = (node.getConfig() as { conversationId?: unknown } | undefined)?.conversationId;
+  return typeof id === "string" && id ? id : node.getId();
+}
+
+export function newConversationId(): string {
+  return `conv-${crypto.randomUUID()}`;
+}
+
+/** Messages sent to the model: failed or empty replies are left out. */
+export function historyFor(messages: ChatMsg[]): ChatMessage[] {
+  return messages
+    .filter((m) => m.role === "user" || (m.status !== "error" && m.content.trim() !== ""))
+    .map((m) => ({ role: m.role, content: m.content }));
+}
+
+/** Delay between UI updates while streaming (deltas are batched). */
+const FLUSH_MS = 40;
+
+const cancels = new Map<string, () => Promise<boolean>>();
+const pending = new Map<string, { content: string; reasoning: string; timer: ReturnType<typeof setTimeout> | null }>();
+
+function msgId(): string {
+  return crypto.randomUUID();
+}
+
+function emptyConversation(): Conversation {
+  const providers = useLlmProviderStore.getState().providers;
+  const p = providers.find((x) => x.defaultModel) ?? providers[0];
+  return {
+    providerId: p?.id ?? null,
+    model: p?.defaultModel ?? null,
+    messages: [],
+    requestId: null,
+    warning: null,
+  };
+}
+
+interface AssistantStore {
+  conversations: Record<string, Conversation>;
+  /** Create the conversation for `key` if missing. */
+  ensure: (key: string) => void;
+  setProvider: (key: string, providerId: string) => void;
+  setModel: (key: string, model: string) => void;
+  send: (key: string, text: string) => void;
+  stop: (key: string) => void;
+  clear: (key: string) => void;
+  /** Tab closed: stop any stream and forget the conversation. */
+  dispose: (key: string) => void;
+}
+
+export const useAssistantStore = create<AssistantStore>((set, get) => {
+  const patch = (key: string, fn: (c: Conversation) => Partial<Conversation>) =>
+    set((s) => {
+      const c = s.conversations[key];
+      return c ? { conversations: { ...s.conversations, [key]: { ...c, ...fn(c) } } } : s;
+    });
+
+  const patchMsg = (key: string, id: string, fn: (m: ChatMsg) => Partial<ChatMsg>) =>
+    patch(key, (c) => ({ messages: c.messages.map((m) => (m.id === id ? { ...m, ...fn(m) } : m)) }));
+
+  const flush = (key: string, id: string) => {
+    const p = pending.get(id);
+    if (!p) return;
+    if (p.timer) clearTimeout(p.timer);
+    pending.delete(id);
+    if (p.content || p.reasoning) {
+      patchMsg(key, id, (m) => ({ content: m.content + p.content, reasoning: m.reasoning + p.reasoning }));
+    }
+  };
+
+  const queue = (key: string, id: string, delta: string, channel: Channel) => {
+    let p = pending.get(id);
+    if (!p) {
+      p = { content: "", reasoning: "", timer: null };
+      pending.set(id, p);
+    }
+    if (channel === "reasoning") p.reasoning += delta;
+    else p.content += delta;
+    if (!p.timer) p.timer = setTimeout(() => flush(key, id), FLUSH_MS);
+  };
+
+  return {
+    conversations: {},
+
+    ensure: (key) => {
+      if (get().conversations[key]) return;
+      set((s) => ({ conversations: { ...s.conversations, [key]: emptyConversation() } }));
+    },
+
+    setProvider: (key, providerId) => {
+      const p = useLlmProviderStore.getState().providers.find((x) => x.id === providerId);
+      patch(key, () => ({ providerId, model: p?.defaultModel ?? null }));
+    },
+
+    setModel: (key, model) => patch(key, () => ({ model: model.trim() || null })),
+
+    send: (key, text) => {
+      const c = get().conversations[key];
+      const body = text.trim();
+      if (!c || !body || c.requestId) return;
+
+      const user: ChatMsg = { id: msgId(), role: "user", content: body, reasoning: "", status: "done" };
+      const reply: ChatMsg = { id: msgId(), role: "assistant", content: "", reasoning: "", status: "streaming" };
+      const messages = [...c.messages, user];
+
+      if (!c.providerId) {
+        patch(key, () => ({
+          messages: [...messages, { ...reply, status: "error", error: "No provider selected. Add one in AI Providers." }],
+        }));
+        return;
+      }
+
+      const h = streamChat({
+        providerId: c.providerId,
+        model: c.model ?? undefined,
+        messages: historyFor(messages),
+        onDelta: (delta, channel) => queue(key, reply.id, delta, channel),
+      });
+      cancels.set(key, h.cancel);
+      patch(key, () => ({ messages: [...messages, reply], requestId: h.requestId, warning: null }));
+
+      h.started
+        .then((s) => {
+          patchMsg(key, reply.id, () => ({ model: s.model }));
+          if (s.warning) patch(key, () => ({ warning: s.warning }));
+        })
+        .catch(() => {}); // reported through `done`
+
+      h.done
+        .then((outcome) => {
+          flush(key, reply.id);
+          patchMsg(key, reply.id, () => ({
+            status: outcome.cancelled ? "cancelled" : "done",
+            usage: outcome.usage,
+          }));
+        })
+        .catch((e: unknown) => {
+          flush(key, reply.id);
+          patchMsg(key, reply.id, () => ({ status: "error", error: e instanceof Error ? e.message : String(e) }));
+        })
+        .finally(() => {
+          cancels.delete(key);
+          patch(key, (cur) => (cur.requestId === h.requestId ? { requestId: null } : {}));
+        });
+    },
+
+    stop: (key) => {
+      void cancels.get(key)?.();
+    },
+
+    clear: (key) => {
+      get().stop(key);
+      patch(key, () => ({ messages: [], warning: null }));
+    },
+
+    dispose: (key) => {
+      get().stop(key);
+      set((s) => {
+        const { [key]: _gone, ...rest } = s.conversations;
+        return { conversations: rest };
+      });
+    },
+  };
+});

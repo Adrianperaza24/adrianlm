@@ -7,7 +7,9 @@ import type { ReactNode } from "react";
 
 interface Props {
   content: string;
-  mdFilePath: string;
+  /** The note's path, used to resolve Excalidraw embeds. Omit for text that is
+   *  not a note (assistant replies): embeds are then not expanded. */
+  mdFilePath?: string;
 }
 
 export function MarkdownRenderer({ content, mdFilePath }: Props) {
@@ -16,7 +18,7 @@ export function MarkdownRenderer({ content, mdFilePath }: Props) {
   } = {
     // Excalidraw embed — injected by remarkExcalidraw plugin
     "excalidraw-embed": ({ path }) => {
-      if (!path) return null;
+      if (!path || !mdFilePath) return null;
       return <ExcalidrawSnippet path={path} mdFilePath={mdFilePath} />;
     },
 
@@ -45,7 +47,7 @@ export function MarkdownRenderer({ content, mdFilePath }: Props) {
 
   return (
     <ReactMarkdown
-      remarkPlugins={[remarkGfm, remarkExcalidraw]}
+      remarkPlugins={mdFilePath ? [remarkGfm, remarkExcalidraw] : [remarkGfm]}
       components={components as Components}
     >
       {content}
