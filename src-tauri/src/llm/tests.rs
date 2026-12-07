@@ -1,0 +1,485 @@
+use std::time::Duration;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
+
+use super::commands::{is_local, validate_request_id};
+use super::config::{self, ProviderConfig, ProviderKind};
+use super::lines::LineBuffer;
+use super::ollama::{NdjsonDecoder, OllamaNative};
+use super::openai::{OpenAiCompatible, SseDecoder};
+use super::*;
+
+fn feed_all(dec: &mut dyn StreamDecoder, chunks: &[&[u8]]) -> Result<Vec<StreamEvent>, LlmError> {
+    let mut out = Vec::new();
+    for c in chunks {
+        out.extend(dec.feed(c)?);
+    }
+    out.extend(dec.finish()?);
+    Ok(out)
+}
+
+fn text_of(events: &[StreamEvent]) -> String {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            StreamEvent::Delta(s) => Some(s.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn req(model: &str) -> ChatRequest {
+    ChatRequest {
+        model: model.into(),
+        messages: vec![ChatMessage { role: Role::User, content: "hi".into() }],
+    }
+}
+
+// --- line splitting --------------------------------------------------------
+
+#[test]
+fn lines_across_chunks_crlf_and_split_utf8() {
+    let mut lb = LineBuffer::default();
+    let text = "ä line\r\nsecond\nthi".as_bytes();
+    // Split inside the two-byte 'ä'.
+    assert!(lb.push(&text[..1]).unwrap().is_empty());
+    assert_eq!(lb.push(&text[1..]).unwrap(), vec!["ä line", "second"]);
+    assert_eq!(lb.push(b"rd\n").unwrap(), vec!["third"]);
+    assert_eq!(lb.take_rest().unwrap(), None);
+    lb.push(b"tail").unwrap();
+    assert_eq!(lb.take_rest().unwrap(), Some("tail".into()));
+}
+
+// --- Ollama NDJSON ---------------------------------------------------------
+
+const OLLAMA_STREAM: &str = concat!(
+    r#"{"model":"m","message":{"role":"assistant","content":"Hel"},"done":false}"#, "\n",
+    r#"{"model":"m","message":{"role":"assistant","content":"lo"},"done":false}"#, "\n",
+    r#"{"model":"m","message":{"role":"assistant","content":""},"done":true,"done_reason":"stop","prompt_eval_count":12,"eval_count":2}"#, "\n",
+);
+
+#[test]
+fn ndjson_byte_by_byte() {
+    let bytes = OLLAMA_STREAM.as_bytes();
+    let chunks: Vec<&[u8]> = bytes.chunks(1).collect();
+    let ev = feed_all(&mut NdjsonDecoder::default(), &chunks).unwrap();
+    assert_eq!(text_of(&ev), "Hello");
+    assert_eq!(
+        ev.last().unwrap(),
+        &StreamEvent::Done {
+            finish_reason: Some("stop".into()),
+            usage: Some(Usage { input_tokens: Some(12), output_tokens: Some(2) }),
+        }
+    );
+}
+
+#[test]
+fn ndjson_error_line_and_cut_off() {
+    let err = feed_all(&mut NdjsonDecoder::default(), &[b"{\"error\":\"model 'x' not found\"}\n"]);
+    assert_eq!(err, Err(LlmError::Api { status: None, message: "model 'x' not found".into() }));
+
+    // No done line: decoder yields no Done, the driver reports the cut-off.
+    let ev = feed_all(
+        &mut NdjsonDecoder::default(),
+        &[br#"{"message":{"content":"a"},"done":false}"#],
+    )
+    .unwrap();
+    assert!(!ev.iter().any(|e| matches!(e, StreamEvent::Done { .. })));
+
+    assert!(matches!(
+        feed_all(&mut NdjsonDecoder::default(), &[b"not json\n"]),
+        Err(LlmError::Protocol(_))
+    ));
+}
+
+#[test]
+fn ollama_body_sets_num_ctx() {
+    let p = OllamaNative::new("http://h", Some(16_384));
+    let b = p.chat_body(&req("llama3.1:8b"));
+    assert_eq!(b["options"]["num_ctx"], 16_384);
+    assert_eq!(b["stream"], true);
+    assert_eq!(b["messages"][0]["role"], "user");
+    assert!(OllamaNative::new("http://h", None).chat_body(&req("m")).get("options").is_none());
+
+    let models = p
+        .parse_models(br#"{"models":[{"name":"qwen2.5:14b"},{"name":"llama3.1:8b"}]}"#)
+        .unwrap();
+    assert_eq!(models, vec!["qwen2.5:14b", "llama3.1:8b"]);
+}
+
+// --- OpenAI-compatible SSE -------------------------------------------------
+
+const SSE_STREAM: &str = concat!(
+    ": keep-alive\n\n",
+    "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n",
+    "data: {\"choices\":[{\"delta\":{\"content\":\"Hi \"}}]}\r\n\r\n",
+    "data:{\"choices\":[{\"delta\":{\"content\":\"there\"},\"finish_reason\":null}]}\n\n",
+    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2}}\n\n",
+    "data: [DONE]\n\n",
+);
+
+#[test]
+fn sse_byte_by_byte() {
+    let bytes = SSE_STREAM.as_bytes();
+    let chunks: Vec<&[u8]> = bytes.chunks(1).collect();
+    let ev = feed_all(&mut SseDecoder::default(), &chunks).unwrap();
+    assert_eq!(text_of(&ev), "Hi there");
+    assert_eq!(
+        ev.last().unwrap(),
+        &StreamEvent::Done {
+            finish_reason: Some("stop".into()),
+            usage: Some(Usage { input_tokens: Some(5), output_tokens: Some(2) }),
+        }
+    );
+}
+
+#[test]
+fn sse_without_done_marker() {
+    // finish_reason seen, connection closed without [DONE]: normal end.
+    let ev = feed_all(
+        &mut SseDecoder::default(),
+        &[b"data: {\"choices\":[{\"delta\":{\"content\":\"x\"},\"finish_reason\":\"length\"}]}"],
+    )
+    .unwrap();
+    assert_eq!(
+        ev.last().unwrap(),
+        &StreamEvent::Done { finish_reason: Some("length".into()), usage: None }
+    );
+    // Neither: no Done.
+    let ev = feed_all(&mut SseDecoder::default(), &[b"data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n"]).unwrap();
+    assert!(!ev.iter().any(|e| matches!(e, StreamEvent::Done { .. })));
+}
+
+#[test]
+fn sse_error_object() {
+    let r = feed_all(&mut SseDecoder::default(), &[b"data: {\"error\":{\"message\":\"rate limited\"}}\n\n"]);
+    assert_eq!(r, Err(LlmError::Api { status: None, message: "rate limited".into() }));
+}
+
+#[test]
+fn openai_models_and_body() {
+    let p = OpenAiCompatible::new("http://h/v1", None);
+    assert_eq!(
+        p.parse_models(br#"{"object":"list","data":[{"id":"a"},{"id":"b"}]}"#).unwrap(),
+        vec!["a", "b"]
+    );
+    assert!(p.chat_body(&req("m")).get("options").is_none());
+}
+
+#[test]
+fn error_body_messages() {
+    assert_eq!(error_message_from_body(br#"{"error":"nope"}"#), "nope");
+    assert_eq!(error_message_from_body(br#"{"error":{"message":"bad key"}}"#), "bad key");
+    assert_eq!(error_message_from_body(b"  plain  "), "plain");
+    assert_eq!(error_message_from_body(b""), "(empty response body)");
+}
+
+// --- config ---------------------------------------------------------------
+
+fn cfg(base_url: &str) -> ProviderConfig {
+    ProviderConfig {
+        id: "p".into(),
+        kind: ProviderKind::OpenAiCompatible,
+        label: "P".into(),
+        base_url: base_url.into(),
+        default_model: None,
+        num_ctx: None,
+    }
+}
+
+#[test]
+fn config_validation() {
+    for p in config::default_providers() {
+        config::validate(&p).unwrap();
+    }
+    assert!(config::validate(&cfg("https://api.openai.com/v1")).is_ok());
+    assert!(config::validate(&cfg("file:///etc")).is_err());
+    assert!(config::validate(&cfg("http://user:pw@host/v1")).is_err());
+    assert!(config::validate(&cfg("http://host/v1?x=1")).is_err());
+    assert!(config::validate(&cfg("not a url")).is_err());
+    let mut bad_id = cfg("http://h");
+    bad_id.id = "../x".into();
+    assert!(config::validate(&bad_id).is_err());
+    let mut bad_ctx = cfg("http://h");
+    bad_ctx.num_ctx = Some(10);
+    assert!(config::validate(&bad_ctx).is_err());
+}
+
+#[test]
+fn config_parse_roundtrip_and_rejects() {
+    let list = config::default_providers();
+    assert_eq!(config::parse(&config::serialize(&list)).unwrap(), list);
+
+    let dup = config::serialize(&[cfg("http://a"), cfg("http://b")]);
+    assert!(config::parse(&dup).unwrap_err().contains("duplicate"));
+    assert!(config::parse(r#"{"version":2,"providers":[]}"#).is_err());
+    let ok = r#"{"version":1,"providers":[{"id":"x","kind":"openai_compatible","label":"x","baseUrl":"http://h"}]}"#;
+    assert_eq!(config::parse(ok).unwrap()[0].kind, ProviderKind::OpenAiCompatible);
+    // An API key field is not part of the schema (keys live in the keychain).
+    assert!(config::parse(
+        r#"{"version":1,"providers":[{"id":"x","kind":"openai_compatible","label":"x","baseUrl":"http://h","apiKey":"sk"}]}"#
+    )
+    .is_err());
+}
+
+#[test]
+fn config_load_seeds_and_preserves_invalid() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(config::FILE_NAME);
+
+    assert_eq!(config::load(dir.path()), config::default_providers());
+    assert!(path.exists(), "default seeded on first load");
+
+    std::fs::write(&path, "{ broken").unwrap();
+    assert_eq!(config::load(dir.path()), config::default_providers());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ broken", "hand edit kept");
+}
+
+#[test]
+fn request_ids_and_locality() {
+    assert!(validate_request_id("req-1_A").is_ok());
+    assert!(validate_request_id("").is_err());
+    assert!(validate_request_id("a b").is_err());
+    assert!(validate_request_id(&"x".repeat(129)).is_err());
+
+    assert!(is_local(&cfg("http://127.0.0.1:11434")));
+    assert!(is_local(&cfg("http://localhost:1234/v1")));
+    assert!(is_local(&cfg("http://[::1]:8080/v1")));
+    assert!(!is_local(&cfg("https://api.openai.com/v1")));
+    assert!(!is_local(&cfg("http://192.168.1.5:11434")));
+}
+
+// --- transport against a mock HTTP server -----------------------------------
+
+/// Serves one connection: captures the request, writes `head`, then each body
+/// part with `gap` between them. Reports the request text and whether the
+/// client hung up before all parts were written.
+async fn mock_server(
+    head: &'static str,
+    parts: Vec<String>,
+    gap: Duration,
+) -> (String, oneshot::Receiver<(String, bool)>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (tx, rx) = oneshot::channel();
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let request = read_request(&mut sock).await;
+        sock.write_all(head.as_bytes()).await.unwrap();
+        let mut hung_up = false;
+        for p in parts {
+            if sock.write_all(p.as_bytes()).await.is_err() || sock.flush().await.is_err() {
+                hung_up = true;
+                break;
+            }
+            tokio::time::sleep(gap).await;
+        }
+        let _ = tx.send((request, hung_up));
+    });
+    (base, rx)
+}
+
+async fn read_request(sock: &mut tokio::net::TcpStream) -> String {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    loop {
+        let n = sock.read(&mut tmp).await.unwrap();
+        buf.extend_from_slice(&tmp[..n]);
+        let text = String::from_utf8_lossy(&buf);
+        if let Some(h) = text.find("\r\n\r\n") {
+            let len = text[..h]
+                .lines()
+                .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap()))
+                .unwrap_or(0);
+            if buf.len() >= h + 4 + len {
+                return text.into_owned();
+            }
+        }
+        if n == 0 {
+            return String::from_utf8_lossy(&buf).into_owned();
+        }
+    }
+}
+
+const OK_NDJSON: &str = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nConnection: close\r\n\r\n";
+const OK_SSE: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+
+#[tokio::test]
+async fn ollama_stream_end_to_end() {
+    let parts = OLLAMA_STREAM.lines().map(|l| format!("{l}\n")).collect();
+    let (base, rx) = mock_server(OK_NDJSON, parts, Duration::from_millis(5)).await;
+    let p = OllamaNative::new(&base, Some(8192));
+    let mut text = String::new();
+    let out = stream_chat(&build_client(), &p, &req("m"), &CancellationToken::new(), |d| text.push_str(d))
+        .await
+        .unwrap();
+    assert_eq!(text, "Hello");
+    assert!(!out.cancelled);
+    assert_eq!(out.finish_reason.as_deref(), Some("stop"));
+    let (request, _) = rx.await.unwrap();
+    assert!(request.starts_with("POST /api/chat "));
+    assert!(request.contains(r#""num_ctx":8192"#));
+}
+
+#[tokio::test]
+async fn cancel_stops_mid_stream_and_closes_connection() {
+    let parts: Vec<String> = (0..200)
+        .map(|i| format!("{{\"message\":{{\"content\":\"t{i} \"}},\"done\":false}}\n"))
+        .collect();
+    let (base, rx) = mock_server(OK_NDJSON, parts, Duration::from_millis(20)).await;
+    let p = OllamaNative::new(&base, None);
+    let cancel = CancellationToken::new();
+    let mut n = 0;
+    let c2 = cancel.clone();
+    let out = tokio::time::timeout(
+        Duration::from_secs(5),
+        stream_chat(&build_client(), &p, &req("m"), &cancel, |_| {
+            n += 1;
+            if n == 3 {
+                c2.cancel();
+            }
+        }),
+    )
+    .await
+    .expect("cancel returns promptly")
+    .unwrap();
+    assert!(out.cancelled);
+    assert!(n < 10, "stopped after {n} chunks");
+    // The server sees the hang-up long before its 200 parts are written.
+    let (_, hung_up) = tokio::time::timeout(Duration::from_secs(5), rx).await.unwrap().unwrap();
+    assert!(hung_up);
+}
+
+#[tokio::test]
+async fn cancel_before_response_headers() {
+    // Server accepts but never answers (a model still loading).
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let (_sock, _) = listener.accept().await.unwrap();
+        tokio::time::sleep(Duration::from_secs(30)).await;
+    });
+    let cancel = CancellationToken::new();
+    let c2 = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        c2.cancel();
+    });
+    let p = OllamaNative::new(&base, None);
+    let out = tokio::time::timeout(Duration::from_secs(5), stream_chat(&build_client(), &p, &req("m"), &cancel, |_| {}))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(out.cancelled);
+}
+
+#[tokio::test]
+async fn http_error_status_maps_to_api_error() {
+    let head = "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"error\":\"model \\\"nope\\\" not found, try pulling it first\"}";
+    let (base, _rx) = mock_server(head, vec![], Duration::ZERO).await;
+    let p = OllamaNative::new(&base, None);
+    let err = stream_chat(&build_client(), &p, &req("nope"), &CancellationToken::new(), |_| {})
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        LlmError::Api { status: Some(404), message: "model \"nope\" not found, try pulling it first".into() }
+    );
+}
+
+#[tokio::test]
+async fn truncated_stream_is_an_error() {
+    let parts = vec!["{\"message\":{\"content\":\"a\"},\"done\":false}\n".to_string()];
+    let (base, _rx) = mock_server(OK_NDJSON, parts, Duration::ZERO).await;
+    let p = OllamaNative::new(&base, None);
+    let err = stream_chat(&build_client(), &p, &req("m"), &CancellationToken::new(), |_| {})
+        .await
+        .unwrap_err();
+    assert!(matches!(err, LlmError::Protocol(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn openai_stream_sends_bearer_and_decodes() {
+    let parts = vec![SSE_STREAM.to_string()];
+    let (base, rx) = mock_server(OK_SSE, parts, Duration::ZERO).await;
+    let p = OpenAiCompatible::new(&format!("{base}/v1/"), Some("sk-test".into()));
+    let mut text = String::new();
+    let out = stream_chat(&build_client(), &p, &req("m"), &CancellationToken::new(), |d| text.push_str(d))
+        .await
+        .unwrap();
+    assert_eq!(text, "Hi there");
+    assert_eq!(out.usage, Some(Usage { input_tokens: Some(5), output_tokens: Some(2) }));
+    let (request, _) = rx.await.unwrap();
+    assert!(request.starts_with("POST /v1/chat/completions "), "{request}");
+    assert!(request.to_ascii_lowercase().contains("authorization: bearer sk-test"));
+}
+
+#[tokio::test]
+async fn list_models_sorted_and_redirect_not_followed() {
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"models\":[{\"name\":\"b\"},{\"name\":\"a\"}]}";
+    let (base, _rx) = mock_server(head, vec![], Duration::ZERO).await;
+    let models = list_models(&build_client(), &OllamaNative::new(&base, None)).await.unwrap();
+    assert_eq!(models, vec!["a", "b"]);
+
+    let head = "HTTP/1.1 302 Found\r\nLocation: http://example.com/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    let (base, _rx) = mock_server(head, vec![], Duration::ZERO).await;
+    let err = list_models(&build_client(), &OllamaNative::new(&base, None)).await.unwrap_err();
+    assert!(matches!(err, LlmError::Api { status: Some(302), .. }), "{err:?}");
+}
+
+#[tokio::test]
+async fn connection_refused_is_network_error() {
+    // Bind then drop to get a port nobody listens on.
+    let port = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
+    let err = list_models(&build_client(), &OllamaNative::new(&format!("http://127.0.0.1:{port}"), None))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, LlmError::Network(_)), "{err:?}");
+}
+
+// --- real local Ollama (manual) ----------------------------------------------
+
+/// `LLM_TEST_MODEL=llama3.1:8b cargo test llm::tests::live_ollama -- --ignored --nocapture`
+/// Needs `ollama serve` on 127.0.0.1:11434 with the model pulled.
+#[tokio::test]
+#[ignore]
+async fn live_ollama_stream_and_cancel() {
+    let model = std::env::var("LLM_TEST_MODEL").expect("set LLM_TEST_MODEL");
+    let client = build_client();
+    let p = OllamaNative::new("http://127.0.0.1:11434", Some(16_384));
+    let models = list_models(&client, &p).await.expect("Ollama reachable");
+    assert!(models.contains(&model), "{model} not in {models:?}");
+
+    let mut text = String::new();
+    let out = stream_chat(&client, &p, &req_with(&model, "Reply with exactly: ok"), &CancellationToken::new(), |d| {
+        text.push_str(d)
+    })
+    .await
+    .unwrap();
+    println!("reply: {text:?} {out:?}");
+    assert!(!text.is_empty() && !out.cancelled);
+
+    let cancel = CancellationToken::new();
+    let c2 = cancel.clone();
+    let mut chunks = 0;
+    let out = stream_chat(&client, &p, &req_with(&model, "Count from 1 to 500, one number per line."), &cancel, |_| {
+        chunks += 1;
+        if chunks == 5 {
+            c2.cancel();
+        }
+    })
+    .await
+    .unwrap();
+    println!("cancelled after {chunks} chunks");
+    assert!(out.cancelled && chunks < 20);
+}
+
+fn req_with(model: &str, prompt: &str) -> ChatRequest {
+    ChatRequest {
+        model: model.into(),
+        messages: vec![ChatMessage { role: Role::User, content: prompt.into() }],
+    }
+}

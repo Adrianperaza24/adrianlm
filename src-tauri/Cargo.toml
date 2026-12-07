@@ -20,9 +20,15 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 getrandom = "0.3"
 walkdir = "2"
+# LLM bridge (L1): in-process HTTP client, streaming, cancellation.
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "stream", "json"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+tokio = { version = "1", features = ["macros", "time"] }
+tokio-util = "0.7"
 
 [dev-dependencies]
 tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "time"] }
 
 [profile.release]
 panic = "abort"
