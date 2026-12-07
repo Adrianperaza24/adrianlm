@@ -145,14 +145,11 @@ export function FilePanel() {
           description: `Create new file in '${targetDirName}'`,
           placeholder: "e.g. lecture-notes.md",
           confirmLabel: "Create File",
+          // Errors (e.g. name taken) are shown in the modal.
           onConfirm: async (val) => {
-            try {
-              const newPath = await createEmptyFile(targetDir!, val);
-              triggerRefresh();
-              openFile(newPath);
-            } catch (err) {
-              console.error("[FilePanel] Failed to create file:", err);
-            }
+            const newPath = await createEmptyFile(targetDir!, val);
+            triggerRefresh();
+            openFile(newPath);
           },
         });
         break;
@@ -165,12 +162,8 @@ export function FilePanel() {
           placeholder: "e.g. Chapter 1",
           confirmLabel: "Create Folder",
           onConfirm: async (val) => {
-            try {
-              await createEmptyFolder(targetDir!, val);
-              triggerRefresh();
-            } catch (err) {
-              console.error("[FilePanel] Failed to create folder:", err);
-            }
+            await createEmptyFolder(targetDir!, val);
+            triggerRefresh();
           },
         });
         break;
@@ -183,19 +176,15 @@ export function FilePanel() {
           placeholder: "Title / Name...",
           confirmLabel: "Create",
           onConfirm: async (val) => {
-            try {
-              const createdPath = await createFromTemplate(
-                action.template.path,
-                targetDir!,
-                val,
-                action.template.isDir
-              );
-              triggerRefresh();
-              if (!action.template.isDir) {
-                openFile(createdPath);
-              }
-            } catch (err) {
-              console.error("[FilePanel] Failed to instantiate template:", err);
+            const createdPath = await createFromTemplate(
+              action.template.path,
+              targetDir!,
+              val,
+              action.template.isDir
+            );
+            triggerRefresh();
+            if (!action.template.isDir) {
+              openFile(createdPath);
             }
           },
         });
@@ -209,13 +198,9 @@ export function FilePanel() {
             initialValue: target.name,
             confirmLabel: "Rename",
             onConfirm: async (val) => {
-              try {
-                const newPath = replaceBasename(target.path, val);
-                await renamePath(target.path, newPath);
-                triggerRefresh();
-              } catch (err) {
-                console.error("[FilePanel] Failed to rename:", err);
-              }
+              const newPath = replaceBasename(target.path, val);
+              await renamePath(target.path, newPath);
+              triggerRefresh();
             },
           });
         }

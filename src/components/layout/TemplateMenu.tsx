@@ -24,6 +24,7 @@ export function TemplateMenu({ isOpen, onClose, anchorRect }: TemplateMenuProps)
   const [promptType, setPromptType] = useState<"file" | "folder" | "template">("file");
   const [selectedTemplate, setSelectedTemplate] = useState<TemplateEntry | null>(null);
   const [inputValue, setInputValue] = useState("");
+  const [error, setError] = useState<string | null>(null);
   
   const rootPath = useFileSystemStore(s => s.rootPath);
   const selectedPath = useFileSystemStore(s => s.selectedPath);
@@ -37,6 +38,7 @@ export function TemplateMenu({ isOpen, onClose, anchorRect }: TemplateMenuProps)
     if (isOpen) {
       setMode("main");
       setInputValue("");
+      setError(null);
       if (rootPath) {
         getTemplates().then(setTemplates).catch(console.error);
       }
@@ -58,6 +60,7 @@ export function TemplateMenu({ isOpen, onClose, anchorRect }: TemplateMenuProps)
 
   // Focus input when prompt shows
   useEffect(() => {
+    setError(null);
     if (mode === "prompt" && inputRef.current) {
       inputRef.current.focus();
     }
@@ -88,7 +91,8 @@ export function TemplateMenu({ isOpen, onClose, anchorRect }: TemplateMenuProps)
       triggerRefresh();
       onClose();
     } catch (e) {
-      console.error("[TemplateMenu] Create failed:", e);
+      // Shown under the input; the menu stays open so the name can be fixed.
+      setError(e instanceof Error ? e.message : String(e));
     }
   };
 
@@ -129,9 +133,10 @@ export function TemplateMenu({ isOpen, onClose, anchorRect }: TemplateMenuProps)
             className="px-2 py-1 bg-surface border border-subtle rounded text-primary focus:outline-none focus:border-accent"
             placeholder={promptType === "template" ? "Enter title/name..." : "name..."}
             value={inputValue}
-            onChange={e => setInputValue(e.target.value)}
+            onChange={e => { setInputValue(e.target.value); setError(null); }}
             onKeyDown={handleKeyDown}
           />
+          {error && <p role="alert" className="text-xs text-red-400 break-words">{error}</p>}
           <div className="flex justify-end gap-2 mt-1">
             <button className="text-xs hover:text-primary" onClick={() => setMode("main")}>Cancel</button>
             <button className="text-xs text-accent hover:text-accent/80 font-medium" onClick={handleCreate}>Create</button>
