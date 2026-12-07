@@ -381,6 +381,7 @@ pub async fn index_search(
     let opts = search::Options {
         k: k.unwrap_or(search::DEFAULT_K).clamp(1, search::MAX_K),
         budget: budget.unwrap_or(search::DEFAULT_BUDGET).clamp(200, 32_000),
+        ..Default::default()
     };
     search_course(&llm, ws.inner(), &cache, &path, &query, opts).await
 }
@@ -624,7 +625,7 @@ pub async fn retrieve_for_chat(
             },
         ));
     }
-    let r = search_course(llm, ws, cache, &req.path, &query, search::Options { k, budget }).await?;
+    let r = search_course(llm, ws, cache, &req.path, &query, search::Options { k, budget, ..Default::default() }).await?;
     let passages: Vec<Passage> = r
         .hits
         .iter()
