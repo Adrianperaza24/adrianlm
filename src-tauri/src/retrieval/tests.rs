@@ -580,27 +580,19 @@ async fn live_ollama_index() {
     assert_eq!((again.files_indexed, again.chunks_embedded), (1, 1));
 }
 
-/// R5 live check of the phase exit criterion on the local stack:
-/// `LIVE_COURSE=<course folder> LIVE_QUESTION=<question> LIVE_EXPECT=<part of
-/// the expected lecture's path> LLM_TEST_EMBED_MODEL=qwen3-embedding:4b
-/// LLM_TEST_CHAT_MODEL=gemma4:e4b cargo test --lib live_course_answer --
-/// --ignored --nocapture`. Copies the course's notes and transcripts (media
-/// files as empty placeholders) into a temp workspace (`LIVE_WORKDIR` keeps
-/// it between runs), indexes it, then asks the question the way `llm_chat`
-/// does with "Search course" on and checks the answer cites the lecture with
-/// a `#t=` link that resolves.
-#[tokio::test]
-#[ignore]
-async fn live_course_answer() {
-    use super::commands::{retrieve_for_chat, RetrievalRequest, SearchCache};
-    use crate::llm::{build_client, config, context, embed_settings, ollama::OllamaNative, registry::Registry, secrets::MemoryStore};
-    use crate::llm::{stream_chat, Channel, ChatMessage, ChatRequest, LlmState, Role};
-    use std::sync::Arc;
+/// A temp workspace (or `LIVE_WORKDIR`, to reuse the index) with a copy of
+/// the course's notes and transcripts (media files as empty placeholders),
+/// indexed with local Ollama. For the live R5/R6 checks.
+struct LiveCourse {
+    _tmp: tempfile::TempDir,
+    ws: WorkspaceState,
+    app: PathBuf,
+    course: PathBuf,
+}
 
-    let env = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("set {k}"));
-    let (src, question, expect) = (PathBuf::from(env("LIVE_COURSE")), env("LIVE_QUESTION"), env("LIVE_EXPECT"));
-    let (embed_model, chat_model) = (env("LLM_TEST_EMBED_MODEL"), env("LLM_TEST_CHAT_MODEL"));
-
+async fn live_course(src: &Path, embed_model: &str) -> LiveCourse {
+    use crate::llm::{build_client, ollama::OllamaNative};
+    let embed_model = embed_model.to_string();
     // Workspace: a temp dir, or LIVE_WORKDIR to reuse the index.
     let tmp = tempfile::TempDir::new().unwrap();
     let base = std::env::var("LIVE_WORKDIR").map(PathBuf::from).unwrap_or_else(|_| tmp.path().to_path_buf());
@@ -639,7 +631,7 @@ async fn live_course_answer() {
         }
     }
     let mut counts = (0, 0);
-    copy(&src, &c, &mut counts);
+    copy(src, &c, &mut counts);
     println!("copied {} notes, {} transcripts", counts.0, counts.1);
     let c = fs::canonicalize(&c).unwrap();
 
@@ -651,6 +643,31 @@ async fn live_course_answer() {
     let outcome = make_job(&ws, &c, t, false).run(&mut emb, &|| false, &mut |_| {}).await.unwrap();
     println!("index: {:.0}s {outcome:?}", started.elapsed().as_secs_f32());
     assert!(outcome.complete);
+    LiveCourse { _tmp: tmp, ws, app, course: c }
+}
+
+/// R5 live check of the phase exit criterion on the local stack:
+/// `LIVE_COURSE=<course folder> LIVE_QUESTION=<question> LIVE_EXPECT=<part of
+/// the expected lecture's path> LLM_TEST_EMBED_MODEL=qwen3-embedding:4b
+/// LLM_TEST_CHAT_MODEL=gemma4:e4b cargo test --lib live_course_answer --
+/// --ignored --nocapture`. Copies the course's notes and transcripts (media
+/// files as empty placeholders) into a temp workspace (`LIVE_WORKDIR` keeps
+/// it between runs), indexes it, then asks the question the way `llm_chat`
+/// does with "Search course" on and checks the answer cites the lecture with
+/// a `#t=` link that resolves.
+#[tokio::test]
+#[ignore]
+async fn live_course_answer() {
+    use super::commands::{retrieve_for_chat, RetrievalRequest, SearchCache};
+    use crate::llm::{config, context, embed_settings, registry::Registry, secrets::MemoryStore};
+    use crate::llm::{stream_chat, Channel, ChatMessage, ChatRequest, LlmState, Role};
+    use std::sync::Arc;
+
+    let env = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("set {k}"));
+    let (src, question, expect) = (PathBuf::from(env("LIVE_COURSE")), env("LIVE_QUESTION"), env("LIVE_EXPECT"));
+    let (embed_model, chat_model) = (env("LLM_TEST_EMBED_MODEL"), env("LLM_TEST_CHAT_MODEL"));
+
+    let LiveCourse { _tmp, ws, app, course: c } = live_course(&src, &embed_model).await;
 
     // The chat request, as llm_chat builds it.
     let mut providers = config::default_providers();
@@ -748,4 +765,165 @@ fn urlencoding_decode(s: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// R6 evaluation: `EVAL_FILE=../eval/retrieval/<course>.json LIVE_COURSE=<course
+/// folder> LIVE_WORKDIR=<dir> LLM_TEST_EMBED_MODEL=qwen3-embedding:4b cargo
+/// test --lib live_eval -- --ignored --nocapture`. Ranks each question's
+/// expected source in the passages search returns (k = 8, default budget)
+/// for hybrid / hybrid without the query instruction / vectors only /
+/// keywords only, and follow-ups with the last message alone or joined to
+/// the previous question. Prints hit@1/3/8 and MRR; `EVAL_OUT` writes JSON.
+#[tokio::test]
+#[ignore]
+async fn live_eval() {
+    use super::search::{query_text, search, Hit, Loaded, Options};
+    use crate::llm::{build_client, embed::embed, ollama::OllamaNative};
+    use serde_json::Value;
+
+    let env = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("set {k}"));
+    let eval: Value = serde_json::from_str(&fs::read_to_string(env("EVAL_FILE")).unwrap()).unwrap();
+    let model = env("LLM_TEST_EMBED_MODEL");
+    let LiveCourse { _tmp, course, .. } = live_course(Path::new(&env("LIVE_COURSE")), &model).await;
+    let l = Loaded::new(store::load(&course.join(course::MARKER_DIR)).unwrap().unwrap());
+    println!("{} chunks", l.len());
+
+    let client = build_client();
+    let p = OllamaNative::new("http://127.0.0.1:11434", None);
+    let embed_all = async |texts: Vec<String>| -> Vec<Vec<f32>> {
+        embed(&client, &p, &model, &texts, Some(1024), 16, &CancellationToken::new(), |_, _| {}).await.unwrap().vectors
+    };
+
+    // Is passage `h` one of the expected sources?
+    let hit = |h: &Hit, expect: &Value| -> bool {
+        let (path, c) = &l.chunks[h.idx];
+        expect.as_array().unwrap().iter().any(|e| {
+            if e["path"].as_str() != Some(path.as_str()) {
+                return false;
+            }
+            if let Some(slug) = e["slug"].as_str() {
+                return c.chunk.anchor().as_deref() == Some(slug);
+            }
+            match (e["from"].as_f64(), e["to"].as_f64(), c.chunk.start, c.chunk.end) {
+                (Some(a), Some(b), Some(s), Some(t)) => s < b && t > a,
+                (None, None, ..) => true,
+                _ => false,
+            }
+        })
+    };
+    let rank = |hits: &[Hit], expect: &Value| hits.iter().position(|h| hit(h, expect)).map(|i| i + 1);
+
+    #[derive(Default, Clone)]
+    struct Score { n: usize, at1: usize, at3: usize, at8: usize, rr: f64 }
+    impl Score {
+        fn add(&mut self, r: Option<usize>) {
+            self.n += 1;
+            if let Some(r) = r {
+                self.at1 += (r <= 1) as usize;
+                self.at3 += (r <= 3) as usize;
+                self.at8 += (r <= 8) as usize;
+                self.rr += 1.0 / r as f64;
+            }
+        }
+        fn line(&self, name: &str) -> String {
+            let pct = |x: usize| 100.0 * x as f64 / self.n.max(1) as f64;
+            format!("{name:<22} hit@1 {:>5.1}%  hit@3 {:>5.1}%  hit@8 {:>5.1}%  MRR {:.3}  (n={})", pct(self.at1), pct(self.at3), pct(self.at8), self.rr / self.n.max(1) as f64, self.n)
+        }
+    }
+    let opts = Options::default();
+    let mut out = serde_json::Map::new();
+
+    // Questions.
+    let qs = eval["questions"].as_array().unwrap();
+    let texts: Vec<&str> = qs.iter().map(|q| q["q"].as_str().unwrap()).collect();
+    let with = embed_all(texts.iter().map(|q| query_text(&model, q)).collect()).await;
+    let plain = embed_all(texts.iter().map(|q| q.to_string()).collect()).await;
+    let names = ["hybrid", "hybrid-no-instruction", "vectors", "keywords"];
+    let mut scores = vec![Score::default(); names.len()];
+    let mut by_style: std::collections::BTreeMap<String, Score> = Default::default();
+    println!("\n{:<4} {:>6} {:>6} {:>6} {:>6}  question", "id", "hyb", "noins", "vec", "kw");
+    for (i, q) in qs.iter().enumerate() {
+        let runs = [
+            search(&l, texts[i], Some(&with[i]), &opts, &mut |_| true),
+            search(&l, texts[i], Some(&plain[i]), &opts, &mut |_| true),
+            search(&l, "", Some(&with[i]), &opts, &mut |_| true),
+            search(&l, texts[i], None, &opts, &mut |_| true),
+        ];
+        let ranks: Vec<Option<usize>> = runs.iter().map(|h| rank(h, &q["expect"])).collect();
+        for (s, r) in scores.iter_mut().zip(&ranks) {
+            s.add(*r);
+        }
+        by_style.entry(q["style"].as_str().unwrap_or("?").to_string()).or_default().add(ranks[0]);
+        let f = |r: Option<usize>| r.map(|r| r.to_string()).unwrap_or("-".into());
+        println!("{:<4} {:>6} {:>6} {:>6} {:>6}  {}", q["id"].as_str().unwrap(), f(ranks[0]), f(ranks[1]), f(ranks[2]), f(ranks[3]), texts[i]);
+        if ranks[0].is_none_or(|r| r > 3) {
+            for h in runs[0].iter().take(4) {
+                let (path, c) = &l.chunks[h.idx];
+                println!("        got {path} {:?} {:?}", c.chunk.anchor(), h.similarity);
+            }
+        }
+        out.insert(q["id"].as_str().unwrap().into(), serde_json::json!(ranks));
+    }
+    println!();
+    for (s, n) in scores.iter().zip(names) {
+        println!("{}", s.line(n));
+    }
+    for (style, s) in &by_style {
+        println!("{}", s.line(&format!("hybrid / {style}")));
+    }
+
+    // Follow-ups.
+    let fs_ = eval["followUps"].as_array().cloned().unwrap_or_default();
+    if !fs_.is_empty() {
+        let last: Vec<String> = fs_.iter().map(|f| f["q"].as_str().unwrap().to_string()).collect();
+        let joined: Vec<String> = fs_.iter().map(|f| format!("{}\n{}", f["previous"].as_str().unwrap(), f["q"].as_str().unwrap())).collect();
+        let vl = embed_all(last.iter().map(|q| query_text(&model, q)).collect()).await;
+        let vj = embed_all(joined.iter().map(|q| query_text(&model, q)).collect()).await;
+        let (mut sl, mut sj) = (Score::default(), Score::default());
+        println!();
+        for (i, f) in fs_.iter().enumerate() {
+            let rl = rank(&search(&l, &last[i], Some(&vl[i]), &opts, &mut |_| true), &f["expect"]);
+            let rj = rank(&search(&l, &joined[i], Some(&vj[i]), &opts, &mut |_| true), &f["expect"]);
+            sl.add(rl);
+            sj.add(rj);
+            println!("{:<4} last {:?} joined {:?}  {}", f["id"].as_str().unwrap(), rl, rj, last[i]);
+            out.insert(f["id"].as_str().unwrap().into(), serde_json::json!([rl, rj]));
+        }
+        println!("{}", sl.line("follow-up / last"));
+        println!("{}", sj.line("follow-up / joined"));
+    }
+    // EVAL_SWEEP=1: hybrid scores over fusion settings (questions + follow-ups).
+    if std::env::var("EVAL_SWEEP").is_ok() {
+        let fl: Vec<(String, Vec<f32>, Value)> = {
+            let qs: Vec<String> = fs_.iter().map(|f| f["q"].as_str().unwrap().to_string()).collect();
+            let v = embed_all(qs.iter().map(|q| query_text(&model, q)).collect()).await;
+            qs.into_iter().zip(v).zip(fs_.iter()).map(|((q, v), f)| (q, v, f["expect"].clone())).collect()
+        };
+        let mut rows = Vec::new();
+        for kw in [1.0, 0.7, 0.5, 0.3] {
+            for rk in [60.0, 20.0, 10.0] {
+                for cov in [0.34, 0.5, 0.67] {
+                    for cw in [false, true] {
+                        let o = Options { keyword_weight: kw, rrf_k: rk, min_coverage: cov, coverage_weighted: cw, ..Options::default() };
+                        let (mut s, mut sf) = (Score::default(), Score::default());
+                        for (i, q) in qs.iter().enumerate() {
+                            s.add(rank(&search(&l, texts[i], Some(&with[i]), &o, &mut |_| true), &q["expect"]));
+                        }
+                        for (q, v, e) in &fl {
+                            sf.add(rank(&search(&l, q, Some(v), &o, &mut |_| true), e));
+                        }
+                        rows.push((s.at8, s.at3, s.rr + sf.rr, format!("kw {kw:.1} rrf_k {rk:>2} cov {cov:.2} cov_w {cw:<5} | {} | follow-ups MRR {:.3}", s.line("hybrid"), sf.rr / sf.n.max(1) as f64)));
+                    }
+                }
+            }
+        }
+        rows.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)).then(b.2.total_cmp(&a.2)));
+        println!();
+        for r in rows.iter().take(15).chain(rows.iter().rev().take(3)) {
+            println!("{}", r.3);
+        }
+    }
+    if let Ok(path) = std::env::var("EVAL_OUT") {
+        fs::write(path, serde_json::to_string_pretty(&out).unwrap()).unwrap();
+    }
 }

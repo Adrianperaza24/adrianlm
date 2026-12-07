@@ -22,7 +22,10 @@ pub const MAX_K: usize = 32;
 /// Tokens of passages per answer (scope: about 3–4k).
 pub const DEFAULT_BUDGET: usize = 3500;
 pub const MAX_QUERY_CHARS: usize = 2000;
-const RRF_K: f64 = 60.0;
+/// Reciprocal-rank-fusion constant. 10 (not the usual 60) so a passage near
+/// the top of one ranking is not outvoted by many passages that are merely
+/// present in both (R6: hit@3 95 % → 100 % on the evaluation set).
+const RRF_K: f64 = 10.0;
 /// Candidates taken from each ranking before fusion.
 const CANDIDATES: usize = 100;
 const BM25_K1: f64 = 1.2;
@@ -269,14 +272,30 @@ pub struct Hit {
     pub keyword_rank: Option<usize>,
 }
 
+#[derive(Debug, Clone)]
 pub struct Options {
     pub k: usize,
     pub budget: usize,
+    /// Fusion (tuned in R6): weight of the keyword ranking against the
+    /// vector ranking (1.0), the RRF constant, and the minimum keyword
+    /// coverage with vectors present.
+    pub keyword_weight: f64,
+    pub rrf_k: f64,
+    pub min_coverage: f64,
+    /// Scale each keyword contribution by its coverage of the question.
+    pub coverage_weighted: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { k: DEFAULT_K, budget: DEFAULT_BUDGET }
+        Self {
+            k: DEFAULT_K,
+            budget: DEFAULT_BUDGET,
+            keyword_weight: 1.0,
+            rrf_k: RRF_K,
+            min_coverage: MIN_COVERAGE,
+            coverage_weighted: true,
+        }
     }
 }
 
@@ -318,19 +337,20 @@ pub fn search(
     let terms = tokenize(query);
     let mut keyword = l.bm25.rank(&terms);
     if !vector.is_empty() {
-        keyword.retain(|&(i, _)| l.bm25.coverage(&terms, i) >= MIN_COVERAGE);
+        keyword.retain(|&(i, _)| l.bm25.coverage(&terms, i) >= opts.min_coverage);
     }
 
     let mut fused: HashMap<usize, Hit> = HashMap::new();
     for (r, &(i, sim)) in vector.iter().take(CANDIDATES).enumerate() {
         let h = fused.entry(i).or_insert(Hit { idx: i, score: 0.0, similarity: None, vector_rank: None, keyword_rank: None });
-        h.score += 1.0 / (RRF_K + r as f64 + 1.0);
+        h.score += 1.0 / (opts.rrf_k + r as f64 + 1.0);
         h.vector_rank = Some(r + 1);
         h.similarity = Some(sim);
     }
     for (r, &(i, _)) in keyword.iter().take(CANDIDATES).enumerate() {
         let h = fused.entry(i).or_insert(Hit { idx: i, score: 0.0, similarity: None, vector_rank: None, keyword_rank: None });
-        h.score += 1.0 / (RRF_K + r as f64 + 1.0);
+        let w = if opts.coverage_weighted && !vector.is_empty() { l.bm25.coverage(&terms, i) } else { 1.0 };
+        h.score += opts.keyword_weight * w / (opts.rrf_k + r as f64 + 1.0);
         h.keyword_rank = Some(r + 1);
     }
     let mut ranked: Vec<Hit> = fused.into_values().collect();

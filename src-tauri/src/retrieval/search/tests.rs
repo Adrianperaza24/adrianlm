@@ -204,22 +204,22 @@ fn fusion_combines_vector_and_keyword_rankings() {
 #[test]
 fn budget_k_duplicates_and_unavailable_files() {
     let l = Loaded::new(fixture_index(4, &mut zero_vectors));
-    let all = search(&l, "penalty coefficients zero variance matrix", None, &Options { k: 32, budget: 100_000 }, &mut |_| true);
+    let all = search(&l, "penalty coefficients zero variance matrix", None, &Options { k: 32, budget: 100_000, ..Default::default() }, &mut |_| true);
     assert!(all.len() >= 4);
 
-    let two = search(&l, "penalty coefficients zero variance matrix", None, &Options { k: 2, budget: 100_000 }, &mut |_| true);
+    let two = search(&l, "penalty coefficients zero variance matrix", None, &Options { k: 2, budget: 100_000, ..Default::default() }, &mut |_| true);
     assert_eq!(two, all[..2]);
 
     // Budget: the total stays within it.
     let budget = l.chunks[all[0].idx].1.chunk.tokens + 5;
-    let small = search(&l, "penalty coefficients zero variance matrix", None, &Options { k: 32, budget }, &mut |_| true);
+    let small = search(&l, "penalty coefficients zero variance matrix", None, &Options { k: 32, budget, ..Default::default() }, &mut |_| true);
     assert!(small.iter().map(|h| l.chunks[h.idx].1.chunk.tokens).sum::<usize>() <= budget);
     assert!(!small.is_empty());
 
     // A file that may no longer be shown is dropped; the next passage takes its place.
     let first_path = l.chunks[all[0].idx].0.clone();
     let mut asked = Vec::new();
-    let filtered = search(&l, "penalty coefficients zero variance matrix", None, &Options { k: 32, budget: 100_000 }, &mut |p| {
+    let filtered = search(&l, "penalty coefficients zero variance matrix", None, &Options { k: 32, budget: 100_000, ..Default::default() }, &mut |p| {
         asked.push(p.to_string());
         p != first_path
     });
