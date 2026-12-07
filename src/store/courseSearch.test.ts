@@ -207,6 +207,7 @@ describe("course bar and Retrieved row text", () => {
 
     expect(passageRef({ path: "LA/week 3/notas.md", anchor: "regresión-logística" })).toEqual({ path: "LA/week 3/notas.md", anchor: { kind: "heading", slug: "regresión-logística" } });
     expect(passageRef({ path: "LA/lecture.mp4", anchor: "t=600" })).toEqual({ path: "LA/lecture.mp4", anchor: { kind: "time", seconds: 600 } });
+    expect(passageRef({ path: "B/books/BDA3.pdf", anchor: "page=40" })).toEqual({ path: "B/books/BDA3.pdf", anchor: { kind: "page", page: 40 } });
     expect(passageRef({ path: "LA/a.md" })).toEqual({ path: "LA/a.md", anchor: null });
 
     // Bare timestamps inside exactly one lecture's passage become links.

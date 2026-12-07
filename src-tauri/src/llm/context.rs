@@ -373,7 +373,7 @@ pub struct Passage {
 }
 
 /// Tokens for the passages' instructions; budget passages with this taken off.
-pub const PASSAGES_FRAME_TOKENS: usize = 300;
+pub const PASSAGES_FRAME_TOKENS: usize = 340;
 /// Tokens for the tags around one passage.
 pub const PER_PASSAGE_TOKENS: usize = PER_SOURCE_TOKENS + 20;
 
@@ -401,6 +401,7 @@ Cite every passage you use with a Markdown link the user can click: the link tex
 cite attribute in parentheses, for example [Matrix rank](adrianlm://open?path=week3/notes.md#matrix-rank). Transcript lines are \
 \"[mm:ss] Speaker: text\"; to point at one moment, write the time as a link with the seconds after #t=, for example \
 [12:30](adrianlm://open?path=<path>#t=750) with <path> copied from the passage, never a bare [12:30]. \
+A PDF passage's cite link opens its first page; for another page of that PDF, change the number after #page=. \
 Only link to passages and sources given here.";
 
 /// The passages as a block of the system message. With no passages it tells

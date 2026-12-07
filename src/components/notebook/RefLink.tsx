@@ -4,6 +4,7 @@ import { checkRef, openReference, type ParsedRef } from "../../lib/references";
 function anchorLabel(r: ParsedRef): string {
   if (!r.anchor) return "";
   if (r.anchor.kind === "heading") return ` › ${r.anchor.slug}`;
+  if (r.anchor.kind === "page") return `, page ${r.anchor.page}`;
   const s = Math.floor(r.anchor.seconds);
   const h = Math.floor(s / 3600);
   const mm = String(Math.floor((s % 3600) / 60)).padStart(h ? 2 : 1, "0");

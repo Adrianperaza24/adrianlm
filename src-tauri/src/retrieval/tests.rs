@@ -102,7 +102,7 @@ fn course_fixture(root: &Path) -> PathBuf {
 
 fn make_job<'a>(ws: &'a WorkspaceState, course_dir: &Path, t: Target, rebuild: bool) -> Job<'a> {
     let marker = course::ensure_marker(ws, course_dir).unwrap();
-    Job { ws, course: course_dir.to_path_buf(), marker, target: t, rebuild, cancel: CancellationToken::new() }
+    Job { ws, course: course_dir.to_path_buf(), marker, target: t, rebuild, cancel: CancellationToken::new(), pdf: crate::pdf::PdfText::InProcess }
 }
 
 async fn run_with(job: &Job<'_>, emb: &mut Fake, paused: &(dyn Fn() -> bool + Send + Sync)) -> (Result<Outcome, JobError>, Vec<Progress>) {
@@ -519,6 +519,64 @@ async fn retrieve_for_chat_builds_cited_passages() {
     assert_eq!(err.code, "no_index");
 }
 
+/// R7: PDFs are indexed per page and cited with `#page=`.
+#[tokio::test]
+async fn pdfs_are_indexed_by_page_and_cited() {
+    use super::commands::{retrieve_for_chat, RetrievalRequest, SearchCache};
+    use crate::llm::{config, embed_settings, registry::Registry, secrets::MemoryStore, LlmState};
+    use crate::pdf::test_pdf;
+    use std::sync::Arc;
+
+    let (_tmp, root, ws) = test_workspace();
+    let c = root.join("Bayes");
+    fs::create_dir_all(c.join(course::MARKER_DIR)).unwrap();
+    write(&c.join("week1/notes.md"), "# Priors\n\nA prior encodes belief.\n");
+    let long = "Hamiltonian Monte Carlo explores the posterior with gradients. ".repeat(40);
+    fs::create_dir_all(c.join("books")).unwrap();
+    fs::write(c.join("books/stan.pdf"), test_pdf(&["Stan Users Guide", "", "Chapter 2 Regression", &long, "Divergent transitions\nmean the sampler failed."])).unwrap();
+    fs::write(c.join("books/scan.pdf"), test_pdf(&["", ""])).unwrap();
+    fs::write(c.join("books/fake.pdf"), "not a pdf").unwrap();
+    let c = fs::canonicalize(&c).unwrap();
+
+    let job = make_job(&ws, &c, target("m", Some(8)), false);
+    let out = run(&job, &mut fake(8)).await;
+    let idx = load(&c);
+    assert_eq!(paths(&idx), ["books/stan.pdf", "week1/notes.md"]);
+    let skipped: Vec<(&str, &str)> = out.skipped.iter().map(|s| (s.path.as_str(), s.reason.as_str())).collect();
+    assert_eq!(skipped, [("books/fake.pdf", "not a valid PDF"), ("books/scan.pdf", "no text (a scanned or image-only PDF)")]);
+    let stan = &idx.files["books/stan.pdf"];
+    assert_eq!(stan.entry.kind, ChunkKind::Pdf);
+    let pages: Vec<(u32, u32)> = stan.chunks.iter().map(|c| c.chunk.pages.unwrap()).collect();
+    assert_eq!(pages.first(), Some(&(1, 3)));
+    assert!(pages.iter().filter(|p| **p == (4, 4)).count() >= 2);
+    assert_eq!(pages.last(), Some(&(5, 5)));
+
+    // Unchanged on the next run (skipped files are not retried either).
+    let mut emb = fake(8);
+    let again = run(&job, &mut emb).await;
+    assert!(emb.calls.is_empty());
+    assert_eq!((again.files_unchanged, again.files_indexed), (2, 0));
+
+    let app = root.join("../llm");
+    fs::create_dir_all(&app).unwrap();
+    let mut providers = config::default_providers();
+    providers[0].base_url = "http://127.0.0.1:9".into();
+    let llm = LlmState::new(
+        Registry::new(app.clone(), providers, Arc::new(MemoryStore::default())),
+        embed_settings::EmbeddingStore::new(app, embed_settings::EmbeddingSettings { provider_id: "ollama".into(), model: "m".into(), dimensions: None, batch_size: 4 }),
+    );
+    let req = RetrievalRequest { path: c.display().to_string(), k: None, budget: None };
+    let (block, r) = retrieve_for_chat(&llm, &ws, &SearchCache::default(), &req, "divergent transitions sampler", 10_000).await.unwrap();
+    let p = &r.passages[0];
+    assert_eq!((p.kind, p.path.as_str(), p.anchor.as_deref()), (ChunkKind::Pdf, "Bayes/books/stan.pdf", Some("page=5")));
+    assert_eq!(p.label, "Bayes/books/stan.pdf · p. 5");
+    assert!(p.start.is_none());
+    let block = block.unwrap();
+    assert!(block.contains("kind=\"pdf\" name=\"Bayes/books/stan.pdf · p. 5\""), "{block}");
+    assert!(block.contains("cite=\"adrianlm://open?path=Bayes/books/stan.pdf#page=5\""));
+    assert!(block.contains("#page="));
+}
+
 /// R3 live check against local Ollama, in a temp workspace (never in a real
 /// course): `LLM_TEST_EMBED_MODEL=qwen3-embedding:4b
 /// [INDEX_TEST_TRANSCRIPT=<lecture>.transcription.json] cargo test --lib
@@ -582,7 +640,8 @@ async fn live_ollama_index() {
 
 /// A temp workspace (or `LIVE_WORKDIR`, to reuse the index) with a copy of
 /// the course's notes and transcripts (media files as empty placeholders),
-/// indexed with local Ollama. For the live R5/R6 checks.
+/// plus its PDFs with `LIVE_PDFS=1`, indexed with local Ollama. For the live
+/// R5/R6/R7 checks.
 struct LiveCourse {
     _tmp: tempfile::TempDir,
     ws: WorkspaceState,
@@ -605,7 +664,8 @@ async fn live_course(src: &Path, embed_model: &str) -> LiveCourse {
 
     // Copy notes and transcripts; media files become empty placeholders.
     let c = root.join(src.file_name().unwrap());
-    fn copy(from: &Path, to: &Path, counts: &mut (usize, usize)) {
+    let pdfs = std::env::var("LIVE_PDFS").is_ok_and(|v| v == "1");
+    fn copy(from: &Path, to: &Path, counts: &mut (usize, usize, usize), pdfs: bool) {
         for e in fs::read_dir(from).unwrap().flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
             let p = e.path();
@@ -613,7 +673,7 @@ async fn live_course(src: &Path, embed_model: &str) -> LiveCourse {
                 continue;
             }
             if p.is_dir() {
-                copy(&p, &to.join(&name), counts);
+                copy(&p, &to.join(&name), counts, pdfs);
             } else if name.ends_with(".md") || name.ends_with(".transcription.json") {
                 fs::create_dir_all(to).unwrap();
                 let dest = to.join(&name);
@@ -621,6 +681,13 @@ async fn live_course(src: &Path, embed_model: &str) -> LiveCourse {
                     fs::copy(&p, &dest).unwrap();
                 }
                 if name.ends_with(".md") { counts.0 += 1 } else { counts.1 += 1 }
+            } else if pdfs && name.to_lowercase().ends_with(".pdf") {
+                fs::create_dir_all(to).unwrap();
+                let dest = to.join(&name);
+                if !dest.exists() {
+                    fs::copy(&p, &dest).unwrap();
+                }
+                counts.2 += 1;
             } else if job::MEDIA_EXTS.iter().any(|x| name.to_lowercase().ends_with(&format!(".{x}"))) {
                 fs::create_dir_all(to).unwrap();
                 let dest = to.join(&name);
@@ -630,9 +697,9 @@ async fn live_course(src: &Path, embed_model: &str) -> LiveCourse {
             }
         }
     }
-    let mut counts = (0, 0);
-    copy(src, &c, &mut counts);
-    println!("copied {} notes, {} transcripts", counts.0, counts.1);
+    let mut counts = (0, 0, 0);
+    copy(src, &c, &mut counts, pdfs);
+    println!("copied {} notes, {} transcripts, {} PDFs", counts.0, counts.1, counts.2);
     let c = fs::canonicalize(&c).unwrap();
 
     // Index (resumes / skips unchanged files with LIVE_WORKDIR).
@@ -654,7 +721,9 @@ async fn live_course(src: &Path, embed_model: &str) -> LiveCourse {
 /// files as empty placeholders) into a temp workspace (`LIVE_WORKDIR` keeps
 /// it between runs), indexes it, then asks the question the way `llm_chat`
 /// does with "Search course" on and checks the answer cites the lecture with
-/// a `#t=` link that resolves.
+/// a `#t=` link that resolves. R7: with `LIVE_PDFS=1` and a PDF as
+/// `LIVE_EXPECT`, a `#page=` link to it counts; `LIVE_EXPECT_TEXT` must then
+/// be on the cited page (as pdf.js numbers pages: from 1, in file order).
 #[tokio::test]
 #[ignore]
 async fn live_course_answer() {
@@ -706,20 +775,43 @@ async fn live_course_answer() {
     // Links: each must resolve; one must be a moment in the expected lecture.
     // Markdown links count as written; bare or bracketed URLs as the app
     // links them (`linkBareRefs`).
-    let mut links: Vec<(&str, bool)> = Vec::new();
+    // Each URL: (url, Markdown link, clickable in the app). The app links
+    // `[url]`, `[label (url)]` and bare URLs (`linkBareRefs`), not `(url)`.
+    let mut links: Vec<(&str, bool, bool)> = Vec::new();
     for (i, _) in answer.match_indices("adrianlm://open?path=") {
         let l = answer[i..].split([')', ' ', '>', '"', ']', '\n']).next().unwrap().trim_end_matches(['.', ',', ';', ':']);
-        links.push((l, answer[..i].ends_with("](")));
+        let (before, after) = (&answer[..i], &answer[i + l.len()..]);
+        let markdown = before.ends_with("](");
+        let line = before.rsplit('\n').next().unwrap_or("");
+        let clickable = markdown
+            || before.ends_with('[')
+            || (before.ends_with('(') && after.starts_with(")]") && line.contains('['))
+            || !before.ends_with(|c: char| c == '(' || c == '<' || c == '[' || c.is_alphanumeric());
+        links.push((l, markdown, clickable));
     }
     let proper = links.iter().filter(|l| l.1).count();
-    println!("links: {} Markdown, {} bare (linked by the app)", proper, links.len() - proper);
+    let clickable = links.iter().filter(|l| l.2).count();
+    println!("links: {} Markdown, {} more linked by the app, {} not clickable", proper, clickable - proper, links.len() - clickable);
     let mut cited = false;
-    for (l, _) in &links {
+    for (l, _, clickable) in &links {
+        if !clickable {
+            println!("  link {l} -> NOT CLICKABLE");
+            continue;
+        }
         let (path, frag) = l["adrianlm://open?path=".len()..].split_once('#').unwrap_or((&l["adrianlm://open?path=".len()..], ""));
         let path = urlencoding_decode(path);
         let ok = crate::llm::context::check_ref(&ws, &path).is_ok();
         println!("  link {l} -> {}", if ok { "ok" } else { "DOES NOT RESOLVE" });
         cited |= ok && path.contains(&expect) && frag.starts_with("t=");
+        if let (true, Some(page), Ok(want)) = (ok && path.contains(&expect), frag.strip_prefix("page="), std::env::var("LIVE_EXPECT_TEXT")) {
+            let abs = crate::llm::context::check_ref(&ws, &path).unwrap();
+            let pages = crate::pdf::extract_pages(&fs::read(abs).unwrap()).unwrap();
+            let n: usize = page.parse().unwrap();
+            let text = pages.get(n - 1).map(|t| t.to_lowercase()).unwrap_or_default();
+            let found = text.contains(&want.to_lowercase());
+            println!("    page {n} of {}: {}", pages.len(), if found { format!("contains \"{want}\"") } else { format!("does NOT contain \"{want}\"") });
+            cited |= found;
+        }
     }
     // Bare [mm:ss] the app links (linkPassageTimes): inside exactly one lecture's passage.
     let mut linked_by_app = 0;
@@ -743,7 +835,7 @@ async fn live_course_answer() {
             linked_by_app += 1;
         }
     }
-    println!("explicit #t= link to the lecture: {cited}; bare timestamps the app links to it: {linked_by_app}");
+    println!("cited with a working link (#t=, or #page= with the expected text): {cited}; bare timestamps the app links: {linked_by_app}");
     assert!(top3, "expected lecture not in the top 3 passages");
     assert!(cited || linked_by_app > 0, "the answer does not cite the expected lecture with a working #t= link");
 }

@@ -178,13 +178,15 @@ export function updateIndex(opts: UpdateIndexOptions): {
 export interface SearchHit {
   /** Workspace-relative, as cited in links (the media file for transcripts). */
   path: string;
-  kind: "note" | "transcript";
-  /** Link fragment: heading slug or `t=<seconds>`. */
+  kind: "note" | "transcript" | "pdf";
+  /** Link fragment: heading slug, `t=<seconds>` or `page=<n>`. */
   anchor: string | null;
   headingPath: string[];
   start: number | null;
   end: number | null;
   speakers: string[];
+  /** PDFs: first and last page. */
+  pages: [number, number] | null;
   text: string;
   tokens: number;
   score: number;

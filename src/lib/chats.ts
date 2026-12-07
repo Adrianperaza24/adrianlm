@@ -27,7 +27,7 @@ export interface StoredRetrieval {
   mode: "hybrid" | "keyword" | "none";
   tokens: number;
   warning?: string;
-  passages: { path: string; kind: "note" | "transcript"; anchor?: string; label: string; start?: number; end?: number }[];
+  passages: { path: string; kind: "note" | "transcript" | "pdf"; anchor?: string; label: string; start?: number; end?: number }[];
 }
 
 export interface Chat {

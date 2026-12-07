@@ -3,18 +3,23 @@ import { create } from "zustand";
 import { canRoute, routeFile } from "./tabRouter";
 import { useTranscriptionStore } from "../store/transcriptionStore";
 import { useFileSystemStore } from "../store/fileSystemStore";
+import { usePdfNavStore } from "./pdf";
 
 /**
  * Clickable references in assistant replies (roadmap L8):
  * `adrianlm://open?path=<workspace-relative path>#<anchor>`, anchor = a
- * heading slug for notes or `t=<seconds>` for media. Rust checks every cited
+ * heading slug for notes, `t=<seconds>` for media or `page=<n>` for PDFs (R7). Rust checks every cited
  * path (`llm_check_refs`: inside the workspace, not on the deny-list, an
  * existing file) before the link becomes clickable; others render as text.
  */
 
 export const REF_PREFIX = "adrianlm://open?";
 
-export type RefAnchor = { kind: "heading"; slug: string } | { kind: "time"; seconds: number } | null;
+export type RefAnchor =
+  | { kind: "heading"; slug: string }
+  | { kind: "time"; seconds: number }
+  | { kind: "page"; page: number }
+  | null;
 
 export interface ParsedRef {
   path: string;
@@ -64,6 +69,9 @@ export function parseRef(href: string | undefined | null): ParsedRef | null {
   if (frag.startsWith("t=")) {
     const seconds = parseTime(frag.slice(2));
     if (seconds !== null) anchor = { kind: "time", seconds };
+  } else if (/^page=\d{1,6}$/.test(frag)) {
+    const page = Number(frag.slice(5));
+    if (page >= 1) anchor = { kind: "page", page };
   } else if (frag) {
     const slug = slugify(frag);
     if (slug) anchor = { kind: "heading", slug };
@@ -77,7 +85,13 @@ export function encodeRefPath(path: string): string {
 }
 
 export function refHref(path: string, anchor: RefAnchor): string {
-  const frag = !anchor ? "" : anchor.kind === "time" ? `#t=${Math.floor(anchor.seconds)}` : `#${anchor.slug}`;
+  const frag = !anchor
+    ? ""
+    : anchor.kind === "time"
+      ? `#t=${Math.floor(anchor.seconds)}`
+      : anchor.kind === "page"
+        ? `#page=${anchor.page}`
+        : `#${anchor.slug}`;
   return `${REF_PREFIX}path=${encodeRefPath(path)}${frag}`;
 }
 
@@ -101,7 +115,7 @@ export function linkTimestamps(markdown: string, mediaPath: string | ((seconds: 
     .join("");
 }
 
-/** Link text for a reference URL: the time, the heading slug or the file name. */
+/** Link text for a reference URL: the time, the heading slug, the page or the file name. */
 function refLabel(url: string): string {
   const r = parseRef(url);
   if (!r) return url;
@@ -112,15 +126,17 @@ function refLabel(url: string): string {
     return `${h ? `${h}:` : ""}${mm}:${String(s % 60).padStart(2, "0")}`;
   }
   if (r.anchor?.kind === "heading") return r.anchor.slug;
+  if (r.anchor?.kind === "page") return `p. ${r.anchor.page}`;
   return r.path.split("/").pop() ?? r.path;
 }
 
 const REF_URL = String.raw`adrianlm://open\?[^\s<>()\[\]]+`;
 
 /**
- * Reference URLs a model wrote without Markdown link syntax — `[adrianlm://…]`
- * or a bare `adrianlm://…` — become links (not in code; real links and
- * `<…>` autolinks are left alone). Small models often do this.
+ * Reference URLs a model wrote without Markdown link syntax — `[adrianlm://…]`,
+ * `[label (adrianlm://…)]` or a bare `adrianlm://…` — become links (not in
+ * code; real links and `<…>` autolinks are left alone). Small models often
+ * do this.
  */
 export function linkBareRefs(markdown: string): string {
   const parts = markdown.split(/(```[\s\S]*?```|`[^`\n]*`)/g);
@@ -129,6 +145,10 @@ export function linkBareRefs(markdown: string): string {
       i % 2 === 1
         ? part
         : part
+            .replace(
+              new RegExp(String.raw`(?<!\])\[([^\[\]\n]{1,300}?)\s*\((${REF_URL})\)\](?!\()`, "g"),
+              (_w, label: string, url: string) => `[${label.trim()}](${url})`,
+            )
             .replace(new RegExp(String.raw`(?<!\]\()\[(${REF_URL})\](?!\()`, "g"), (_w, url: string) => `[${refLabel(url)}](${url})`)
             .replace(new RegExp(String.raw`(?<![(<\[\w])(${REF_URL})`, "g"), (_whole: string, url: string) => {
               const m = /[.,;:!?]+$/.exec(url);
@@ -199,12 +219,13 @@ useFileSystemStore.subscribe((s, prev) => {
 /** A heading to scroll to once the note is shown (consumed by NotebookTab). */
 export const useReferenceStore = create<{ pending: { path: string; slug: string } | null }>(() => ({ pending: null }));
 
-/** Open a checked reference: the file's tab, then the heading or the time. */
+/** Open a checked reference: the file's tab, then the heading, the time or the page. */
 export function openReference(abs: string, anchor: RefAnchor): boolean {
   if (!canRoute(abs)) return false;
   if (anchor?.kind === "heading") useReferenceStore.setState({ pending: { path: abs, slug: anchor.slug } });
   routeFile(abs);
   if (anchor?.kind === "time") useTranscriptionStore.getState().requestSeek(abs, anchor.seconds);
+  if (anchor?.kind === "page") usePdfNavStore.getState().requestPage(abs, anchor.page);
   return true;
 }
 

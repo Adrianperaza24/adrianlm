@@ -303,6 +303,7 @@ fn range(c: &IndexedChunk) -> Option<(f64, f64)> {
     match c.chunk.kind {
         ChunkKind::Note => c.chunk.lines.map(|(a, b)| (a as f64, b as f64 + 1.0)),
         ChunkKind::Transcript => c.chunk.start.zip(c.chunk.end),
+        ChunkKind::Pdf => c.chunk.pages.map(|(a, b)| (a as f64, b as f64 + 1.0)),
     }
 }
 
