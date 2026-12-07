@@ -16,8 +16,6 @@
 //! start/end seconds and its speakers; the anchor is `t=<floor(start)>`.
 //!
 //! Tokens are estimated as in L4 (chars / 3, pessimistic).
-//! Not used outside tests until the index job (R3).
-#![allow(dead_code)]
 
 use std::ops::Range;
 
@@ -73,7 +71,8 @@ pub struct Chunk {
 
 impl Chunk {
     /// URL fragment for an `adrianlm://open?path=…#…` link (L8): the heading
-    /// slug, or `t=<seconds>`.
+    /// slug, or `t=<seconds>`. Used by search results (R4).
+    #[allow(dead_code)]
     pub fn anchor(&self) -> Option<String> {
         match self.kind {
             ChunkKind::Note => self.slug.clone(),

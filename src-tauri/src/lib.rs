@@ -54,6 +54,9 @@ pub fn run() {
                 std::sync::Arc::new(llm::secrets::KeychainStore),
             ), llm::embed_settings::EmbeddingStore::load(&app_data_dir)));
 
+            // Course index jobs (R3), one per course at a time.
+            app.manage(retrieval::commands::IndexJobs::default());
+
             // Assistant chats (L7): per course, global ones in appDataDir/chats.
             app.manage(chats::ChatStore::new(&app_data_dir));
 
@@ -140,6 +143,9 @@ pub fn run() {
             llm::commands::llm_get_embedding_settings,
             llm::commands::llm_save_embedding_settings,
             llm::commands::llm_test_embeddings,
+            retrieval::commands::index_status,
+            retrieval::commands::index_update,
+            retrieval::commands::index_cancel,
             chats::chat_list,
             chats::chat_load,
             chats::chat_append,

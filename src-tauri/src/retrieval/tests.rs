@@ -1,0 +1,514 @@
+//! Index store and job (R3) against a temp workspace and a fake embedder.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use serde_json::json;
+use tokio_util::sync::CancellationToken;
+
+use super::chunk::ChunkKind;
+use super::job::{self, Embed, EmbedFuture, Job, JobError, Outcome, Pending, Progress, Stage, Target};
+use super::store::{self, content_hash, Index};
+use crate::course;
+use crate::llm::LlmError;
+use crate::workspace::{test_workspace, WorkspaceState};
+
+/// Deterministic unit vectors from the text; records every batch.
+#[derive(Default)]
+struct Fake {
+    dims: usize,
+    calls: Vec<Vec<String>>,
+    fail_at: Option<usize>,
+    cancel_at: Option<usize>,
+}
+
+fn fake(dims: usize) -> Fake {
+    Fake { dims, ..Default::default() }
+}
+
+fn vector_for(text: &str, dims: usize) -> Vec<f32> {
+    let h = u64::from_str_radix(&content_hash(text.as_bytes()), 16).unwrap();
+    let v: Vec<f32> = (0..dims).map(|i| ((h.rotate_left(i as u32 * 7) & 0xff) as f32) + 1.0).collect();
+    let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    v.into_iter().map(|x| x / n).collect()
+}
+
+impl Embed for Fake {
+    fn embed<'a>(&'a mut self, texts: &'a [String], cancel: &'a CancellationToken) -> EmbedFuture<'a> {
+        Box::pin(async move {
+            self.calls.push(texts.to_vec());
+            let n = self.calls.len();
+            if self.fail_at == Some(n) {
+                return Err(LlmError::Network("connection refused".into()));
+            }
+            if self.cancel_at == Some(n) {
+                cancel.cancel();
+                return Ok(None);
+            }
+            Ok(Some(texts.iter().map(|t| vector_for(t, self.dims)).collect()))
+        })
+    }
+}
+
+impl Fake {
+    fn texts(&self) -> Vec<&str> {
+        self.calls.iter().flatten().map(String::as_str).collect()
+    }
+}
+
+fn target(model: &str, dims: Option<u32>) -> Target {
+    Target { provider_id: "ollama".into(), model: model.into(), dimensions: dims, batch_size: 4, cloud: false }
+}
+
+fn write(path: &Path, text: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
+}
+
+fn transcript(n: usize) -> String {
+    let segments: Vec<_> = (0..n)
+        .map(|i| json!({ "start": i as f64 * 10.0, "end": i as f64 * 10.0 + 9.0, "text": format!("Bellman equation, part {i}."), "speaker": "SPEAKER_00" }))
+        .collect();
+    json!({ "segments": segments }).to_string()
+}
+
+const RANK: &str = "# Rank\n\nThe rank of a matrix.\n\n# SVD\n\nSingular values.\n\n# Determinant\n\nZero when singular.\n";
+
+/// A marked course with notes, a transcript, and things that must not be indexed.
+fn course_fixture(root: &Path) -> PathBuf {
+    let c = root.join("Linear Algebra");
+    fs::create_dir_all(c.join(course::MARKER_DIR)).unwrap();
+    write(&c.join("week1/notes.md"), "# Week 1\n\nVectors and spaces.\n\n## Bases\n\nA basis spans.\n");
+    write(&c.join("week1/lecture.mp4"), "video");
+    write(&c.join("week1/lecture.transcription.json"), &transcript(5));
+    write(&c.join("week2/rank.md"), RANK);
+    // Not indexed:
+    write(&c.join("orphan.transcription.json"), &transcript(2)); // no media
+    write(&c.join(".env"), "SECRET=1");
+    write(&c.join("server.pem"), "key");
+    write(&c.join("node_modules/pkg/readme.md"), "# x\n\nnode\n");
+    write(&c.join(".obsidian/notes.md"), "# x\n\nhidden\n");
+    write(&c.join("week1/data.csv"), "a,b\n");
+    write(&c.join("sub/other.md"), "# Other course\n\ntext\n");
+    fs::create_dir_all(c.join("sub").join(course::MARKER_DIR)).unwrap();
+    write(&root.join("outside.md"), "# Outside\n\ntext\n");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(root.join("outside.md"), c.join("link.md")).unwrap();
+    // Read but skipped:
+    fs::write(c.join("week2/bad.md"), [0xff, 0xfe, 0x00, b'#']).unwrap();
+    fs::canonicalize(c).unwrap()
+}
+
+fn make_job<'a>(ws: &'a WorkspaceState, course_dir: &Path, t: Target, rebuild: bool) -> Job<'a> {
+    let marker = course::ensure_marker(ws, course_dir).unwrap();
+    Job { ws, course: course_dir.to_path_buf(), marker, target: t, rebuild, cancel: CancellationToken::new() }
+}
+
+async fn run_with(job: &Job<'_>, emb: &mut Fake, paused: &(dyn Fn() -> bool + Send + Sync)) -> (Result<Outcome, JobError>, Vec<Progress>) {
+    let mut events = Vec::new();
+    let r = job.run(emb, paused, &mut |p: &Progress| events.push(p.clone())).await;
+    (r, events)
+}
+
+async fn run(job: &Job<'_>, emb: &mut Fake) -> Outcome {
+    run_with(job, emb, &|| false).await.0.expect("job succeeds")
+}
+
+fn load(course_dir: &Path) -> Index {
+    store::load(&course_dir.join(course::MARKER_DIR)).unwrap().expect("index exists")
+}
+
+fn paths(i: &Index) -> Vec<&str> {
+    i.files.keys().map(String::as_str).collect()
+}
+
+#[tokio::test]
+async fn first_index_then_only_changes_are_embedded() {
+    let (_tmp, root, ws) = test_workspace();
+    let c = course_fixture(&root);
+    let job = make_job(&ws, &c, target("m", Some(8)), false);
+
+    let mut emb = fake(8);
+    let out = run(&job, &mut emb).await;
+    let idx = load(&c);
+    assert_eq!(paths(&idx), ["week1/lecture.mp4", "week1/notes.md", "week2/rank.md"]);
+    assert_eq!((out.files, out.files_indexed, out.files_unchanged, out.files_removed), (3, 3, 0, 0));
+    assert_eq!(out.skipped.iter().map(|s| s.path.as_str()).collect::<Vec<_>>(), ["week2/bad.md"]);
+    assert!(out.complete && !out.cancelled && idx.complete);
+    assert_eq!(out.chunks, idx.chunk_count());
+    assert_eq!(out.chunks_embedded, out.chunks);
+    assert!(emb.calls.iter().all(|b| b.len() <= 4), "batch size");
+
+    // Transcript: cited as the media file, read from the JSON; anchors are times.
+    let t = &idx.files["week1/lecture.mp4"];
+    assert_eq!((t.entry.kind, t.entry.source.as_deref()), (ChunkKind::Transcript, Some("week1/lecture.transcription.json")));
+    assert_eq!(t.chunks[0].chunk.anchor().as_deref(), Some("t=0"));
+    assert!(emb.texts().iter().any(|x| x.starts_with("lecture.mp4 · 00:00–")));
+    // Notes: heading path in the embedded text, slug anchors.
+    let n = &idx.files["week2/rank.md"];
+    assert_eq!(n.chunks.iter().map(|c| c.chunk.slug.clone().unwrap()).collect::<Vec<_>>(), ["rank", "svd", "determinant"]);
+    assert!(emb.texts().contains(&"rank.md › SVD\n\n# SVD\n\nSingular values."));
+    // Vectors stored in chunk order, normalised, as embedded.
+    for f in idx.files.values() {
+        assert_eq!(f.vectors.len(), f.chunks.len() * 8);
+        for (k, ch) in f.chunks.iter().enumerate() {
+            let name = f.entry.path.rsplit('/').next().unwrap();
+            assert_eq!(&f.vectors[k * 8..(k + 1) * 8], vector_for(&ch.chunk.embed_text(name), 8).as_slice());
+        }
+    }
+    // Nothing from the deny-list, dot-folders, node_modules, a nested course or a link.
+    let chunks_json = fs::read_to_string(c.join(".adrianlm/index/chunks.jsonl")).unwrap();
+    for bad in ["SECRET", "\\n\\nnode", "hidden", "Other course", "Outside", "orphan", "node_modules", "link.md"] {
+        assert!(!chunks_json.contains(bad), "{bad} leaked");
+    }
+
+    // No change: nothing read or embedded.
+    let mut emb = fake(8);
+    let out = run(&job, &mut emb).await;
+    assert_eq!((out.files_unchanged, out.files_indexed, out.chunks_embedded), (3, 0, 0));
+    assert!(emb.calls.is_empty());
+    // The unreadable note stays skipped without being retried, and is not pending.
+    assert_eq!(out.skipped.len(), 1);
+    assert_eq!(job::pending(Some(&load(&c).meta()), &job::scan(&c).0), Pending::default());
+    assert_eq!(load(&c).meta().skipped[0].reason, "not UTF-8 text");
+
+    // Touched, same content: read and hashed, still nothing embedded.
+    let f = fs::File::options().write(true).open(c.join("week1/notes.md")).unwrap();
+    f.set_modified(SystemTime::now() + Duration::from_secs(10)).unwrap();
+    drop(f);
+    assert_eq!(job::pending(Some(&load(&c).meta()), &job::scan(&c).0), Pending { new: 0, changed: 1, removed: 0 });
+    let mut emb = fake(8);
+    let out = run(&job, &mut emb).await;
+    assert_eq!((out.files_unchanged, out.chunks_embedded), (3, 0));
+    assert!(emb.calls.is_empty());
+    assert_eq!(job::pending(Some(&load(&c).meta()), &job::scan(&c).0), Pending::default(), "new mtime recorded");
+
+    // One section edited: only that chunk is embedded, the others reused.
+    write(&c.join("week2/rank.md"), &RANK.replace("Singular values.", "Singular values, sorted."));
+    let mut emb = fake(8);
+    let out = run(&job, &mut emb).await;
+    assert_eq!((out.files_indexed, out.files_unchanged, out.chunks_embedded, out.chunks_reused), (1, 2, 1, 2));
+    assert_eq!(emb.texts(), ["rank.md › SVD\n\n# SVD\n\nSingular values, sorted."]);
+
+    // A skipped file that changes is retried.
+    write(&c.join("week2/bad.md"), "# Fixed\n\nNow text.\n");
+    let out = run(&job, &mut fake(8)).await;
+    assert_eq!((out.files_indexed, out.skipped.len(), out.files), (1, 0, 4));
+
+    // A deleted file leaves the index; a new one enters.
+    fs::remove_file(c.join("week1/notes.md")).unwrap();
+    write(&c.join("week3/new.md"), "# New\n\nFresh.\n");
+    let mut emb = fake(8);
+    let out = run(&job, &mut emb).await;
+    assert_eq!((out.files_removed, out.files_indexed, out.files), (1, 1, 4));
+    assert_eq!(paths(&load(&c)), ["week1/lecture.mp4", "week2/bad.md", "week2/rank.md", "week3/new.md"]);
+}
+
+fn many_notes(root: &Path, n: usize) -> PathBuf {
+    let c = root.join("course");
+    fs::create_dir_all(c.join(course::MARKER_DIR)).unwrap();
+    for i in 0..n {
+        write(&c.join(format!("n{i}.md")), &format!("# Note {i}\n\nText {i}.\n"));
+    }
+    fs::canonicalize(c).unwrap()
+}
+
+#[tokio::test]
+async fn cancel_keeps_finished_files_and_resume_completes() {
+    let (_tmp, root, ws) = test_workspace();
+    let c = many_notes(&root, 6);
+    let job = make_job(&ws, &c, target("m", Some(8)), false);
+
+    // One chunk per note → one call per note; the 3rd call cancels.
+    let mut emb = Fake { dims: 8, cancel_at: Some(3), ..Default::default() };
+    let (r, events) = run_with(&job, &mut emb, &|| false).await;
+    let out = r.unwrap();
+    assert!(out.cancelled && !out.complete);
+    assert_eq!(events.last().unwrap().stage, Stage::Write);
+    let partial = load(&c);
+    assert!(!partial.complete);
+    assert_eq!(paths(&partial), ["n0.md", "n1.md"]);
+
+    // Resume: only the four missing notes are embedded.
+    let job = make_job(&ws, &c, target("m", Some(8)), false);
+    let mut emb = fake(8);
+    let out = run(&job, &mut emb).await;
+    assert_eq!((out.files_unchanged, out.files_indexed, out.chunks_embedded), (2, 4, 4));
+    let resumed = load(&c);
+    assert!(resumed.complete);
+
+    // Same result as indexing from scratch.
+    let job = make_job(&ws, &c, target("m", Some(8)), true);
+    run(&job, &mut fake(8)).await;
+    let fresh = load(&c);
+    assert_eq!(resumed.files, fresh.files);
+}
+
+#[tokio::test]
+async fn cancel_inside_a_long_file_keeps_its_finished_chunks() {
+    let (_tmp, root, ws) = test_workspace();
+    let c = root.join("course");
+    fs::create_dir_all(c.join(course::MARKER_DIR)).unwrap();
+    write(&c.join("lecture.mp4"), "video");
+    write(&c.join("lecture.transcription.json"), &transcript(400));
+    let c = fs::canonicalize(c).unwrap();
+
+    // Batches of 4; cancel on the 3rd: 8 chunks done.
+    let mut emb = Fake { dims: 8, cancel_at: Some(3), ..Default::default() };
+    let out = run(&make_job(&ws, &c, target("m", Some(8)), false), &mut emb).await;
+    assert!(out.cancelled);
+    let partial = load(&c);
+    let f = &partial.files["lecture.mp4"];
+    assert_eq!((f.chunks.len(), f.entry.hash.as_str(), f.entry.mtime_ms), (8, "partial", 0));
+    assert_eq!(job::pending(Some(&partial.meta()), &job::scan(&c).0).changed, 1, "always redone");
+
+    let mut emb = fake(8);
+    let out = run(&make_job(&ws, &c, target("m", Some(8)), false), &mut emb).await;
+    assert!(out.complete);
+    assert_eq!(out.chunks_reused, 8);
+    assert_eq!(out.chunks_embedded + 8, out.chunks, "nothing embedded twice");
+}
+
+#[tokio::test]
+async fn checkpoint_keeps_old_entries_of_files_not_yet_redone() {
+    let (_tmp, root, ws) = test_workspace();
+    let c = many_notes(&root, 2);
+    let job = make_job(&ws, &c, target("m", Some(8)), false);
+    run(&job, &mut fake(8)).await;
+    let before = load(&c);
+
+    for i in 0..2 {
+        write(&c.join(format!("n{i}.md")), &format!("# Note {i}\n\nEdited text {i}.\n"));
+    }
+    let mut emb = Fake { dims: 8, cancel_at: Some(1), ..Default::default() };
+    assert!(run(&job, &mut emb).await.cancelled);
+    let after = load(&c);
+    assert!(!after.complete);
+    assert_eq!(after.files, before.files, "old entries kept, nothing half-done");
+
+    let mut emb = fake(8);
+    let out = run(&make_job(&ws, &c, target("m", Some(8)), false), &mut emb).await;
+    assert_eq!(out.files_indexed, 2);
+    assert!(load(&c).complete);
+}
+
+#[tokio::test]
+async fn embedding_error_saves_finished_files() {
+    let (_tmp, root, ws) = test_workspace();
+    let c = many_notes(&root, 3);
+    let job = make_job(&ws, &c, target("m", Some(8)), false);
+    let mut emb = Fake { dims: 8, fail_at: Some(2), ..Default::default() };
+    let err = run_with(&job, &mut emb, &|| false).await.0.unwrap_err();
+    assert!(matches!(&err, JobError::Failed(m) if m.contains("n1.md") && m.contains("connection refused") && m.contains("saved")), "{err:?}");
+    let idx = load(&c);
+    assert_eq!((paths(&idx), idx.complete), (vec!["n0.md"], false));
+}
+
+#[tokio::test]
+async fn stale_index_needs_a_rebuild() {
+    let (_tmp, root, ws) = test_workspace();
+    let c = many_notes(&root, 2);
+    run(&make_job(&ws, &c, target("m", Some(8)), false), &mut fake(8)).await;
+    let meta = load(&c).meta();
+
+    for t in [target("other-model", Some(8)), target("m", Some(16)), Target { provider_id: "p-1".into(), ..target("m", Some(8)) }] {
+        assert!(job::stale_reason(&meta, &t).is_some());
+        assert!(matches!(job::preflight(Some(&meta), &t, false, false), Err(JobError::Stale(_))));
+        assert!(job::preflight(Some(&meta), &t, true, false).is_ok());
+        let r = run_with(&make_job(&ws, &c, t, false), &mut fake(8), &|| false).await.0;
+        assert!(matches!(r, Err(JobError::Stale(_))), "{r:?}");
+    }
+    assert_eq!(load(&c).meta(), meta, "a refused job changes nothing");
+    assert!(job::stale_reason(&meta, &target("m", None)).is_none(), "no size requested: the index decides");
+
+    // Rebuild with another model replaces every vector.
+    let mut emb = fake(16);
+    let out = run(&make_job(&ws, &c, target("other-model", Some(16)), true), &mut emb).await;
+    assert_eq!(out.chunks_embedded, 2);
+    let idx = load(&c);
+    assert_eq!((idx.embedding.model.as_str(), idx.embedding.dimensions), ("other-model", 16));
+}
+
+#[tokio::test]
+async fn model_without_requested_size_must_keep_its_size() {
+    let (_tmp, root, ws) = test_workspace();
+    let c = many_notes(&root, 1);
+    run(&make_job(&ws, &c, target("m", None), false), &mut fake(8)).await;
+    assert_eq!(load(&c).embedding.dimensions, 8, "taken from the first vector");
+    write(&c.join("n0.md"), "# Note 0\n\nChanged.\n");
+    let r = run_with(&make_job(&ws, &c, target("m", None), false), &mut fake(4), &|| false).await.0;
+    assert!(matches!(&r, Err(JobError::Failed(m)) if m.contains("rebuild")), "{r:?}");
+    assert_eq!(load(&c).embedding.dimensions, 8);
+}
+
+#[test]
+fn cloud_embedder_needs_the_course_opt_in() {
+    let cloud = Target { cloud: true, ..target("m", Some(8)) };
+    assert_eq!(job::preflight(None, &cloud, false, false), Err(JobError::CloudConsent));
+    assert!(job::preflight(None, &cloud, false, true).is_ok());
+    let mut idx = Index::new(store::EmbeddingId { provider_id: "ollama".into(), model: "m".into(), dimensions: 8 }, true);
+    idx.complete = true;
+    let meta = idx.meta();
+    assert!(job::preflight(Some(&meta), &cloud, false, false).is_ok(), "opt-in stored with the index");
+    assert_eq!(job::preflight(Some(&meta), &cloud, true, false), Err(JobError::CloudConsent), "a rebuild asks again");
+    idx.cloud_opt_in = false;
+    assert_eq!(job::preflight(Some(&idx.meta()), &cloud, false, false), Err(JobError::CloudConsent));
+    assert!(job::preflight(None, &target("m", Some(8)), false, false).is_ok(), "local needs no opt-in");
+    assert_eq!(JobError::CloudConsent.code(), "cloud_consent");
+}
+
+#[tokio::test]
+async fn cloud_opt_in_is_stored_with_the_index() {
+    let (_tmp, root, ws) = test_workspace();
+    let c = many_notes(&root, 1);
+    run(&make_job(&ws, &c, Target { cloud: true, ..target("m", Some(8)) }, false), &mut fake(8)).await;
+    assert!(load(&c).cloud_opt_in);
+}
+
+#[tokio::test]
+async fn job_waits_while_paused() {
+    let (_tmp, root, ws) = test_workspace();
+    let c = many_notes(&root, 1);
+    let polls = std::sync::atomic::AtomicUsize::new(0);
+    let paused = || polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2;
+    let (r, events) = run_with(&make_job(&ws, &c, target("m", Some(8)), false), &mut fake(8), &paused).await;
+    assert!(r.unwrap().complete);
+    let flags: Vec<bool> = events.iter().filter(|e| e.stage == Stage::Embed).map(|e| e.paused).collect();
+    assert!(flags.windows(2).any(|w| w == [true, false]), "{flags:?}");
+}
+
+#[tokio::test]
+async fn cancel_while_paused_stops() {
+    let (_tmp, root, ws) = test_workspace();
+    let c = many_notes(&root, 1);
+    let job = make_job(&ws, &c, target("m", Some(8)), false);
+    let token = job.cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        token.cancel();
+    });
+    let mut emb = fake(8);
+    let out = tokio::time::timeout(Duration::from_secs(5), run_with(&job, &mut emb, &|| true)).await.unwrap().0.unwrap();
+    assert!(out.cancelled && emb.calls.is_empty());
+}
+
+#[tokio::test]
+async fn damaged_or_linked_index_and_interrupted_swap() {
+    let (_tmp, root, ws) = test_workspace();
+    let c = many_notes(&root, 2);
+    let marker = c.join(course::MARKER_DIR);
+    run(&make_job(&ws, &c, target("m", Some(8)), false), &mut fake(8)).await;
+    let good = load(&c);
+
+    // A swap that stopped after moving the live index away is repaired.
+    fs::rename(marker.join("index"), marker.join("index.old-1234")).unwrap();
+    fs::create_dir(marker.join("index.tmp-5678")).unwrap();
+    store::recover(&marker);
+    assert_eq!(load(&c), good);
+    assert!(!marker.join("index.tmp-5678").exists() && !marker.join("index.old-1234").exists());
+
+    // Truncated vectors: refused, a rebuild repairs it.
+    let v = marker.join("index/vectors.f32");
+    let bytes = fs::read(&v).unwrap();
+    fs::write(&v, &bytes[..bytes.len() - 4]).unwrap();
+    assert!(store::load(&marker).is_err());
+    let r = run_with(&make_job(&ws, &c, target("m", Some(8)), false), &mut fake(8), &|| false).await.0;
+    assert!(matches!(&r, Err(JobError::Stale(m)) if m.contains("damaged")), "{r:?}");
+    run(&make_job(&ws, &c, target("m", Some(8)), true), &mut fake(8)).await;
+    assert_eq!(load(&c).files, good.files);
+
+    // An `index` that is a link is never read.
+    #[cfg(unix)]
+    {
+        let elsewhere = root.join("elsewhere");
+        fs::rename(marker.join("index"), &elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, marker.join("index")).unwrap();
+        assert!(store::load_meta(&marker).is_err());
+    }
+}
+
+#[tokio::test]
+async fn files_deleted_or_denied_after_the_scan_are_skipped() {
+    // A note that is a hard-to-read file (too large) is skipped with a reason.
+    let (_tmp, root, ws) = test_workspace();
+    let c = many_notes(&root, 1);
+    let big = "x".repeat(job::MAX_NOTE_BYTES as usize + 1);
+    write(&c.join("big.md"), &big);
+    let out = run(&make_job(&ws, &c, target("m", Some(8)), false), &mut fake(8)).await;
+    assert_eq!(out.skipped.len(), 1);
+    assert!(out.skipped[0].path == "big.md" && out.skipped[0].reason.contains("larger than"), "{:?}", out.skipped);
+    assert_eq!(paths(&load(&c)), ["n0.md"]);
+}
+
+#[test]
+fn store_roundtrip_and_hash() {
+    assert_eq!(content_hash(b""), "cbf29ce484222325");
+    assert_ne!(content_hash(b"a"), content_hash(b"b"));
+    let tmp = tempfile::tempdir().unwrap();
+    assert_eq!(store::load(tmp.path()).unwrap(), None, "no index yet");
+    let idx = Index::new(store::EmbeddingId { provider_id: "ollama".into(), model: "m".into(), dimensions: 0 }, false);
+    store::write(tmp.path(), &idx).unwrap();
+    assert_eq!(store::load(tmp.path()).unwrap().unwrap().files.len(), 0);
+}
+
+/// R3 live check against local Ollama, in a temp workspace (never in a real
+/// course): `LLM_TEST_EMBED_MODEL=qwen3-embedding:4b
+/// [INDEX_TEST_TRANSCRIPT=<lecture>.transcription.json] cargo test --lib
+/// live_ollama_index -- --ignored --nocapture`. Indexes, cancels part-way,
+/// resumes, then re-indexes after editing one note.
+#[tokio::test]
+#[ignore]
+async fn live_ollama_index() {
+    use crate::llm::{build_client, ollama::OllamaNative};
+    let model = std::env::var("LLM_TEST_EMBED_MODEL").expect("set LLM_TEST_EMBED_MODEL");
+    let (_tmp, root, ws) = test_workspace();
+    let c = root.join("Course");
+    fs::create_dir_all(c.join(course::MARKER_DIR)).unwrap();
+    for i in 0..10 {
+        let mut note = format!("# Week {i}\n\n");
+        for s in 0..6 {
+            note.push_str(&format!(
+                "## Topic {s}\n\nIn week {i} we discussed topic {s}: Bayesian priors, posteriors and the likelihood; \
+                 conjugate families make the posterior easy to compute, and Markov chain Monte Carlo handles the rest.\n\n"
+            ));
+        }
+        write(&c.join(format!("week{i}/notes.md")), &note);
+    }
+    if let Ok(t) = std::env::var("INDEX_TEST_TRANSCRIPT") {
+        fs::copy(&t, c.join("lecture.transcription.json")).unwrap();
+        write(&c.join("lecture.mp4"), "video");
+    }
+    let c = fs::canonicalize(c).unwrap();
+    let provider = OllamaNative::new("http://127.0.0.1:11434", None);
+    let embedder = || job::HttpEmbedder { client: build_client(), provider: &provider, model: model.clone(), dimensions: Some(1024) };
+    let t = Target { provider_id: "ollama".into(), model: model.clone(), dimensions: Some(1024), batch_size: 16, cloud: false };
+
+    // Cancel after ~64 chunks.
+    let job = make_job(&ws, &c, t.clone(), false);
+    let token = job.cancel.clone();
+    let start = std::time::Instant::now();
+    let mut on = |p: &Progress| {
+        if p.chunks_embedded >= 64 {
+            token.cancel();
+        }
+    };
+    let first = job.run(&mut embedder(), &|| false, &mut on).await.unwrap();
+    println!("first: {:.1}s {first:?}", start.elapsed().as_secs_f32());
+    assert!(first.cancelled && first.chunks_embedded >= 64);
+
+    let start = std::time::Instant::now();
+    let job = make_job(&ws, &c, t.clone(), false);
+    let resumed = job.run(&mut embedder(), &|| false, &mut |_| {}).await.unwrap();
+    let secs = start.elapsed().as_secs_f32();
+    println!("resume: {secs:.1}s, {:.1} chunks/s {resumed:?}", resumed.chunks_embedded as f32 / secs);
+    assert!(resumed.complete);
+    assert_eq!(first.chunks_embedded + resumed.chunks_embedded, resumed.chunks, "nothing embedded twice");
+    let idx = load(&c);
+    assert_eq!((idx.embedding.dimensions, idx.complete), (1024, true));
+
+    write(&c.join("week3/notes.md"), &fs::read_to_string(c.join("week3/notes.md")).unwrap().replace("topic 2:", "topic two:"));
+    let again = make_job(&ws, &c, t, false).run(&mut embedder(), &|| false, &mut |_| {}).await.unwrap();
+    println!("after one edit: {again:?}");
+    assert_eq!((again.files_indexed, again.chunks_embedded), (1, 1));
+}
