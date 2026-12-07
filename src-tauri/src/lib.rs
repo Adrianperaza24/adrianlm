@@ -8,6 +8,7 @@ mod file_ops;
 mod hf_token;
 mod llm;
 mod media_server;
+mod pdf;
 mod playback;
 mod retrieval;
 mod transcript;
@@ -93,6 +94,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            pdf::pdf_read,
             commands::get_layout_path,
             commands::get_settings_path,
             commands::get_keybindings_path,
