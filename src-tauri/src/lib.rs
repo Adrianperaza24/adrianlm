@@ -51,7 +51,7 @@ pub fn run() {
                 app_data_dir.clone(),
                 llm::config::load(&app_data_dir),
                 std::sync::Arc::new(llm::secrets::KeychainStore),
-            )));
+            ), llm::embed_settings::EmbeddingStore::load(&app_data_dir)));
 
             // Assistant chats (L7): per course, global ones in appDataDir/chats.
             app.manage(chats::ChatStore::new(&app_data_dir));
@@ -136,6 +136,9 @@ pub fn run() {
             llm::commands::llm_summarize_transcript,
             llm::commands::llm_check_refs,
             llm::commands::llm_cancel,
+            llm::commands::llm_get_embedding_settings,
+            llm::commands::llm_save_embedding_settings,
+            llm::commands::llm_test_embeddings,
             chats::chat_list,
             chats::chat_load,
             chats::chat_append,

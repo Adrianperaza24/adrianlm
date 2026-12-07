@@ -291,3 +291,66 @@ export function summarizeTranscript(opts: SummarizeOptions): ChatHandle<SummaryS
     opts.onProgress,
   );
 }
+
+// --- Embeddings (R1) ---------------------------------------------------------
+
+/** Embedding provider/model/size; Rust-owned `appDataDir/embedding.json`. */
+export interface EmbeddingSettings {
+  /** A provider id from the AI Providers list (not Anthropic: it has no embeddings API). */
+  providerId: string;
+  model: string;
+  /** Vector length requested from the server; null = the model's own size. */
+  dimensions: number | null;
+  /** Texts per request. */
+  batchSize: number;
+}
+
+export interface EmbeddingSettingsView {
+  settings: EmbeddingSettings;
+  /**
+   * The provider runs on this machine. If false, indexing a course sends its
+   * whole text to that provider and needs an explicit per-course opt-in (R-D1).
+   */
+  local: boolean;
+  /** Why the settings cannot be used now (provider deleted, Anthropic), else null. */
+  problem: string | null;
+}
+
+export interface EmbedTestResult {
+  providerId: string;
+  model: string;
+  dimensions: number;
+  count: number;
+  latencyMs: number;
+  cancelled: boolean;
+  /** Cosine similarity of the first two texts. */
+  similarity: number | null;
+  local: boolean;
+  warning: string | null;
+}
+
+export function getEmbeddingSettings(): Promise<EmbeddingSettingsView> {
+  return invoke<EmbeddingSettingsView>("llm_get_embedding_settings");
+}
+
+export function saveEmbeddingSettings(settings: EmbeddingSettings): Promise<EmbeddingSettingsView> {
+  return invoke<EmbeddingSettingsView>("llm_save_embedding_settings", { settings });
+}
+
+/**
+ * Embed a few sample texts (or `texts`) with `settings` (unsaved) or the saved
+ * settings. `cancel()` stops it; the result then has `cancelled: true`.
+ */
+export function testEmbeddings(opts: { settings?: EmbeddingSettings; texts?: string[] } = {}): {
+  requestId: string;
+  result: Promise<EmbedTestResult>;
+  cancel: () => Promise<boolean>;
+} {
+  const requestId = `embed-${crypto.randomUUID()}`;
+  const result = invoke<EmbedTestResult>("llm_test_embeddings", {
+    requestId,
+    settings: opts.settings ?? null,
+    texts: opts.texts ?? null,
+  });
+  return { requestId, result, cancel: () => cancelChat(requestId) };
+}

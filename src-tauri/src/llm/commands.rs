@@ -9,6 +9,9 @@
 //! - `llm:progress` `{ requestId, stage, done, total }` (summaries only)
 //!
 //! Exactly one of `llm:done` / `llm:error` ends every accepted request.
+//!
+//! Embeddings (R1): `llm_get_embedding_settings`, `llm_save_embedding_settings`
+//! and `llm_test_embeddings` (awaited, no events; `llm_cancel` stops it).
 
 use std::time::Instant;
 
@@ -17,6 +20,8 @@ use tauri::Emitter;
 use tokio_util::sync::CancellationToken;
 
 use super::config::{ProviderConfig, ProviderKind};
+use super::embed;
+use super::embed_settings::{self, EmbeddingSettings};
 use super::summarize::{self, HttpCompleter, Progress};
 use super::context::{self, ContextRef, ContextReport};
 use super::registry::{KeyUpdate, ProviderInput, SaveResult};
@@ -319,6 +324,146 @@ pub async fn llm_summarize_transcript(
     });
 
     Ok(started)
+}
+
+/// Embedding settings plus what the UI needs to warn about them.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EmbeddingSettingsView {
+    pub settings: EmbeddingSettings,
+    /// The provider runs on this machine. If not, indexing a course needs an
+    /// explicit per-course opt-in (scope R-D1), because the whole course
+    /// text is sent to it.
+    pub local: bool,
+    /// Why the settings cannot be used right now (provider deleted, no
+    /// embeddings API), else null.
+    pub problem: Option<String>,
+}
+
+/// The provider the settings name, if it can embed.
+fn embedding_provider(llm: &LlmState, s: &EmbeddingSettings) -> Result<ProviderConfig, String> {
+    let cfg = llm.registry.get(&s.provider_id)?;
+    if cfg.kind == ProviderKind::Anthropic {
+        return Err(super::anthropic::EMBEDDINGS_UNSUPPORTED.into());
+    }
+    Ok(cfg)
+}
+
+fn embedding_view(llm: &LlmState, settings: EmbeddingSettings) -> EmbeddingSettingsView {
+    let (local, problem) = match embedding_provider(llm, &settings) {
+        Ok(cfg) => (is_local(&cfg), None),
+        Err(e) => (false, Some(e)),
+    };
+    EmbeddingSettingsView { settings, local, problem }
+}
+
+#[tauri::command]
+pub fn llm_get_embedding_settings(llm: Llm<'_>) -> EmbeddingSettingsView {
+    embedding_view(&llm, llm.embedding.get())
+}
+
+/// Validate against the registry and save. Anthropic and unknown providers
+/// are refused; nothing is written then.
+#[tauri::command]
+pub async fn llm_save_embedding_settings(llm: Llm<'_>, settings: EmbeddingSettings) -> Result<EmbeddingSettingsView, String> {
+    let settings = embed_settings::normalized(settings);
+    embed_settings::validate(&settings)?;
+    embedding_provider(&llm, &settings)?;
+    let store = llm.embedding.clone();
+    let saved = tauri::async_runtime::spawn_blocking(move || store.save(settings))
+        .await
+        .map_err(|e| e.to_string())??;
+    Ok(embedding_view(&llm, saved))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EmbedTestResult {
+    pub provider_id: String,
+    pub model: String,
+    /// Length of the returned vectors.
+    pub dimensions: usize,
+    /// Texts embedded (fewer than sent when cancelled).
+    pub count: usize,
+    pub latency_ms: u64,
+    pub cancelled: bool,
+    /// Cosine similarity of the first two texts, as a sanity check.
+    pub similarity: Option<f32>,
+    pub local: bool,
+    pub warning: Option<String>,
+}
+
+const MAX_TEST_TEXTS: usize = 64;
+const MAX_TEST_TEXT_BYTES: usize = 32 * 1024;
+
+/// Sample texts for the test: two related (one Spanish, as in the
+/// transcripts) so the similarity is meaningful.
+fn sample_texts() -> Vec<String> {
+    vec![
+        "Regularisation adds a penalty on large weights to the loss, which reduces overfitting.".into(),
+        "La regularización penaliza los pesos grandes para evitar el sobreajuste del modelo.".into(),
+        "The lecture on Thursday starts at nine in room 2.14.".into(),
+    ]
+}
+
+/// Embed a few texts with the given (possibly unsaved) or saved settings and
+/// report the vector size and timing. `llm_cancel(requestId)` stops it.
+#[tauri::command]
+pub async fn llm_test_embeddings(
+    llm: Llm<'_>,
+    jobs: tauri::State<'_, TranscriptionJobs>,
+    request_id: String,
+    settings: Option<EmbeddingSettings>,
+    texts: Option<Vec<String>>,
+) -> Result<EmbedTestResult, String> {
+    validate_request_id(&request_id)?;
+    let settings = embed_settings::normalized(settings.unwrap_or_else(|| llm.embedding.get()));
+    embed_settings::validate(&settings)?;
+    let texts = texts.filter(|t| !t.is_empty()).unwrap_or_else(sample_texts);
+    if texts.len() > MAX_TEST_TEXTS || texts.iter().any(|t| t.len() > MAX_TEST_TEXT_BYTES) {
+        return Err(LlmError::Invalid(format!(
+            "At most {MAX_TEST_TEXTS} texts of {} KB each",
+            MAX_TEST_TEXT_BYTES / 1024
+        ))
+        .into());
+    }
+    let cfg = embedding_provider(&llm, &settings)?;
+    let (_, provider) = llm.provider(&cfg.id).await?;
+    let local = is_local(&cfg);
+    let warning = (local && transcription_running(&jobs)).then(|| {
+        "A transcription is running; a local embedding model will compete with it for memory and may be slow."
+            .to_string()
+    });
+
+    let token = register(&llm, &request_id)?;
+    let _guard = ActiveGuard { active: llm.active.clone(), id: request_id.clone() };
+    let start = Instant::now();
+    let out = embed::embed(
+        &llm.client,
+        provider.as_ref(),
+        &settings.model,
+        &texts,
+        settings.dimensions,
+        settings.batch_size as usize,
+        &token,
+        |_, _| {},
+    )
+    .await?;
+    let similarity = match out.vectors.as_slice() {
+        [a, b, ..] => Some(embed::cosine(a, b)),
+        _ => None,
+    };
+    Ok(EmbedTestResult {
+        provider_id: cfg.id,
+        model: settings.model,
+        dimensions: out.dims,
+        count: out.vectors.len(),
+        latency_ms: start.elapsed().as_millis() as u64,
+        cancelled: out.cancelled,
+        similarity,
+        local,
+        warning,
+    })
 }
 
 /// Add a request to the active table; its token cancels it.

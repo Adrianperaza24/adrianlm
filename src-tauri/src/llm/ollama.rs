@@ -1,4 +1,4 @@
-//! Ollama native API (`/api/chat`, `/api/tags`).
+//! Ollama native API (`/api/chat`, `/api/tags`, `/api/embed`).
 //!
 //! Used instead of Ollama's OpenAI-compatible endpoint because only the
 //! native API accepts `options.num_ctx` per request (roadmap §3, L-D3).
@@ -71,6 +71,30 @@ impl Provider for OllamaNative {
     fn decoder(&self) -> Box<dyn StreamDecoder> {
         Box::new(NdjsonDecoder::default())
     }
+
+    fn embed_request(
+        &self,
+        client: &Client,
+        model: &str,
+        input: &[String],
+        dimensions: Option<u32>,
+    ) -> Result<RequestBuilder, LlmError> {
+        Ok(client.post(join_url(&self.base_url, "/api/embed")).json(&embed_body(model, input, dimensions)))
+    }
+
+    fn parse_embeddings(&self, body: &[u8]) -> Result<Vec<Vec<f32>>, LlmError> {
+        super::embed::parse_ollama(body)
+    }
+}
+
+/// `{model, input, dimensions?}`: the same body for Ollama `/api/embed` and
+/// OpenAI-compatible `/embeddings`.
+pub(crate) fn embed_body(model: &str, input: &[String], dimensions: Option<u32>) -> Value {
+    let mut body = json!({ "model": model, "input": input });
+    if let Some(d) = dimensions {
+        body["dimensions"] = json!(d);
+    }
+    body
 }
 
 #[derive(Default)]

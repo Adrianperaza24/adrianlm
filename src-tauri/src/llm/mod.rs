@@ -10,6 +10,9 @@
 //! Studio, llama.cpp server, OpenAI, OpenRouter, Groq) and
 //! [`anthropic::Anthropic`] (`/messages`, L6).
 //!
+//! Embeddings (R1, [`embed`]): Ollama `/api/embed` and OpenAI-compatible
+//! `/embeddings`; Anthropic has none. Settings in [`embed_settings`].
+//!
 //! Provider configs are Rust-owned (`appDataDir/llm_providers.json`, see
 //! [`config`], written only by [`registry`]), not part of the frontend-written
 //! `settings.json`: the base URL decides where prompts and API keys are sent.
@@ -19,6 +22,8 @@ pub mod anthropic;
 pub mod commands;
 pub mod config;
 pub mod context;
+pub mod embed;
+pub mod embed_settings;
 mod lines;
 mod sse;
 pub mod ollama;
@@ -173,6 +178,22 @@ pub trait Provider: Send + Sync {
     fn models_request(&self, client: &Client) -> RequestBuilder;
     fn parse_models(&self, body: &[u8]) -> Result<Vec<String>, LlmError>;
     fn decoder(&self) -> Box<dyn StreamDecoder>;
+
+    /// Embeddings request for one batch (R1). Protocols without an
+    /// embeddings API keep the default, which refuses.
+    fn embed_request(
+        &self,
+        _client: &Client,
+        _model: &str,
+        _input: &[String],
+        _dimensions: Option<u32>,
+    ) -> Result<RequestBuilder, LlmError> {
+        Err(LlmError::Invalid("This provider does not support embeddings".into()))
+    }
+    /// Vectors of one embeddings response, in input order (not normalised).
+    fn parse_embeddings(&self, _body: &[u8]) -> Result<Vec<Vec<f32>>, LlmError> {
+        Err(LlmError::Invalid("This provider does not support embeddings".into()))
+    }
 }
 
 /// Build the adapter for a config. `api_key` comes from the keychain.
@@ -338,14 +359,17 @@ pub struct LlmState {
     pub registry: Arc<Registry>,
     /// Running chats by request id.
     pub active: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    /// Embedding provider/model/dimensions (R1), `appDataDir/embedding.json`.
+    pub embedding: Arc<embed_settings::EmbeddingStore>,
 }
 
 impl LlmState {
-    pub fn new(registry: Registry) -> Self {
+    pub fn new(registry: Registry, embedding: embed_settings::EmbeddingStore) -> Self {
         Self {
             client: build_client(),
             registry: Arc::new(registry),
             active: Arc::new(Mutex::new(HashMap::new())),
+            embedding: Arc::new(embedding),
         }
     }
 

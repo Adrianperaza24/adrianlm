@@ -106,7 +106,21 @@ impl Provider for Anthropic {
     fn decoder(&self) -> Box<dyn StreamDecoder> {
         Box::new(AnthropicDecoder::default())
     }
+
+    fn embed_request(
+        &self,
+        _client: &Client,
+        _model: &str,
+        _input: &[String],
+        _dimensions: Option<u32>,
+    ) -> Result<RequestBuilder, LlmError> {
+        Err(LlmError::Invalid(EMBEDDINGS_UNSUPPORTED.into()))
+    }
 }
+
+/// Anthropic offers chat only (scope R-D1).
+pub const EMBEDDINGS_UNSUPPORTED: &str =
+    "Anthropic has no embeddings API. Choose Ollama (local) or an OpenAI-compatible provider for embeddings.";
 
 #[derive(Default)]
 pub struct AnthropicDecoder {

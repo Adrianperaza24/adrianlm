@@ -16,7 +16,7 @@ function emit(name: string, payload: unknown) {
   listeners.get(name)?.forEach((h) => h({ payload }));
 }
 
-const { streamChat, summarizeTranscript, listModels, testConnection, saveProvider, deleteProvider, wouldClearKey, urlOrigin, PROVIDER_PRESETS } = await import("./llm");
+const { streamChat, summarizeTranscript, testEmbeddings, saveEmbeddingSettings, getEmbeddingSettings, listModels, testConnection, saveProvider, deleteProvider, wouldClearKey, urlOrigin, PROVIDER_PRESETS } = await import("./llm");
 const { useLlmProviderStore } = await import("../store/llmProviderStore");
 
 beforeEach(() => listeners.clear());
@@ -168,5 +168,31 @@ describe("provider settings (L2)", () => {
     expect(useLlmProviderStore.getState().providers.map((p) => p.id)).toEqual(["p-1", "p-2"]);
     await expect(store.remove("p-1")).rejects.toThrow("keychain");
     expect(useLlmProviderStore.getState().providers.map((p) => p.id)).toEqual(["p-2"]);
+  });
+});
+
+describe("embedding commands (R1)", () => {
+  it("pass the argument names the Rust commands expect", async () => {
+    const settings = { providerId: "ollama", model: "qwen3-embedding:4b", dimensions: 1024, batchSize: 16 };
+    const view = { settings, local: true, problem: null };
+    mockCommands({
+      llm_get_embedding_settings: () => view,
+      llm_save_embedding_settings: () => view,
+      llm_test_embeddings: () => ({ providerId: "ollama", model: "qwen3-embedding:4b", dimensions: 1024, count: 3, latencyMs: 9, cancelled: false, similarity: 0.8, local: true, warning: null }),
+      llm_cancel: () => true,
+    });
+    expect(await getEmbeddingSettings()).toEqual(view);
+    expect(await saveEmbeddingSettings(settings)).toEqual(view);
+    expect(callsTo("llm_save_embedding_settings")).toEqual([{ settings }]);
+
+    const t = testEmbeddings();
+    expect((await t.result).dimensions).toBe(1024);
+    expect(t.requestId).toMatch(/^embed-[0-9a-f-]+$/);
+    expect(callsTo("llm_test_embeddings")).toEqual([{ requestId: t.requestId, settings: null, texts: null }]);
+    expect(await t.cancel()).toBe(true);
+    expect(callsTo("llm_cancel")).toEqual([{ requestId: t.requestId }]);
+
+    testEmbeddings({ settings, texts: ["a"] });
+    expect(callsTo("llm_test_embeddings")[1]).toMatchObject({ settings, texts: ["a"] });
   });
 });
