@@ -99,7 +99,7 @@ pub fn format_timestamp(sec: f64) -> String {
 }
 
 /// "SPEAKER_01" → "Speaker 1"; other labels unchanged.
-fn speaker_label(raw: &str) -> String {
+pub(crate) fn speaker_label(raw: &str) -> String {
     match raw.strip_prefix("SPEAKER_").and_then(|n| n.parse::<u32>().ok()) {
         Some(n) => format!("Speaker {}", n + 1),
         None => raw.to_string(),

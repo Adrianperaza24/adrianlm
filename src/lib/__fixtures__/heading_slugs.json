@@ -1,0 +1,22 @@
+{
+  "about": "Heading Markdown → rendered text → L8 slug. Checked by src/lib/references.test.ts (remark render + slugify) and src-tauri/src/retrieval/chunk.rs (R2 chunker), so note chunk anchors match what the notebook finds.",
+  "cases": [
+    { "markdown": "2. Eigenvalues & Eigenvectors!", "text": "2. Eigenvalues & Eigenvectors!", "slug": "2-eigenvalues-eigenvectors" },
+    { "markdown": "Introducción a la Física", "text": "Introducción a la Física", "slug": "introducción-a-la-física" },
+    { "markdown": "a -- b", "text": "a -- b", "slug": "a-b" },
+    { "markdown": "Week 3: **Matrix** rank", "text": "Week 3: Matrix rank", "slug": "week-3-matrix-rank" },
+    { "markdown": "See [the SVD](https://example.com/svd \"title\") notes", "text": "See the SVD notes", "slug": "see-the-svd-notes" },
+    { "markdown": "`np.linalg.svd` and _you_", "text": "np.linalg.svd and you", "slug": "nplinalgsvd-and-you" },
+    { "markdown": "Diagram ![arch](./a.png) here", "text": "Diagram  here", "slug": "diagram-here" },
+    { "markdown": "Ecuación de Bellman — ¿por qué?", "text": "Ecuación de Bellman — ¿por qué?", "slug": "ecuación-de-bellman-por-qué" },
+    { "markdown": "Señales y Sistemas (ÜBUNG)", "text": "Señales y Sistemas (ÜBUNG)", "slug": "señales-y-sistemas-übung" },
+    { "markdown": "snake_case \\# literal", "text": "snake_case # literal", "slug": "snakecase-literal" },
+    { "markdown": "Física", "text": "Física", "slug": "fisica" },
+    { "markdown": "Ü-Blatt 3 &amp; 4", "text": "Ü-Blatt 3 & 4", "slug": "ü-blatt-3-4" },
+    { "markdown": "Links <https://x.org/a>", "text": "Links https://x.org/a", "slug": "links-httpsxorga" },
+    { "markdown": "~~old~~ new", "text": "old new", "slug": "old-new" },
+    { "markdown": "Emoji 🚀 launch", "text": "Emoji 🚀 launch", "slug": "emoji-launch" },
+    { "markdown": "ΣΙΣΥΦΟΣ", "text": "ΣΙΣΥΦΟΣ", "slug": "σισυφος" },
+    { "markdown": "Tab\tand  spaces", "text": "Tab\tand  spaces", "slug": "tab-and-spaces" }
+  ]
+}

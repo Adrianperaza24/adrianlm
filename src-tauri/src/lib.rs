@@ -9,6 +9,7 @@ mod hf_token;
 mod llm;
 mod media_server;
 mod playback;
+mod retrieval;
 mod transcript;
 mod workspace;
 
