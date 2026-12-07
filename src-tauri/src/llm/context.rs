@@ -497,6 +497,35 @@ mod tests {
         assert!(estimate_tokens(PREAMBLE) + 40 <= FRAME_TOKENS, "{}", estimate_tokens(PREAMBLE));
     }
 
+    /// L9: @-mention offers the M2 index. Every file it lists must pass the
+    /// attach guard, and nothing on the deny-list may be listed.
+    #[test]
+    fn mention_index_agrees_with_the_attach_guard() {
+        let (_tmp, root, ws) = test_workspace();
+        for f in [
+            "notes.md", "week 1/lecture 1.mp4", "week 1/Café.md", ".env", ".env.local", "week 1/.env",
+            "cert.pem", "server.key", "id_rsa", "id_ed25519.pub", ".ssh/config", ".git/HEAD",
+            "week 1/.adrianlm/chats/a.json", "node_modules/x.md",
+        ] {
+            let p = root.join(f);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, "x").unwrap();
+        }
+        let canon = ws.require_root().unwrap();
+        let list = crate::file_index::list_files(&canon, crate::file_index::MAX_ENTRIES);
+        let files: Vec<&str> = list
+            .entries
+            .iter()
+            .filter(|e| e.kind == crate::file_index::EntryKind::File)
+            .map(|e| e.rel_path.as_str())
+            .collect();
+        assert_eq!(files, ["notes.md", "week 1/Café.md", "week 1/lecture 1.mp4"]);
+        for rel in files {
+            let (_, r) = resolve_for_context(&ws, &canon.join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"));
+            assert_eq!(r, rel);
+        }
+    }
+
     #[test]
     fn cited_paths_are_checked_like_attachments() {
         let (_tmp, root, ws) = test_workspace();
