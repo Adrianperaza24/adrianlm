@@ -97,6 +97,7 @@ export function FileContextMenu({
   return createPortal(
     <div
       ref={menuRef}
+      onContextMenu={(e) => e.preventDefault()}
       className="fixed z-50 bg-surface border border-subtle rounded shadow-xl py-1 text-xs text-secondary min-w-[200px] select-none"
       style={{ top: y, left: x }}
     >

@@ -112,6 +112,8 @@ export function FilePanel() {
   };
 
   const handleContextMenuBackground = (e: React.MouseEvent) => {
+    // Suppress the WebView's native menu (it would open on top of ours).
+    e.preventDefault();
     if (!rootPath) return;
     setContextMenu({
       isOpen: true,

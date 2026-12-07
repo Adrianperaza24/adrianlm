@@ -249,6 +249,7 @@ export function TemplateMenu({ isOpen, onClose, anchorRect }: TemplateMenuProps)
   return createPortal(
     <div 
       ref={menuRef}
+      onContextMenu={(e) => e.preventDefault()}
       className="fixed z-50 bg-surface border border-subtle rounded shadow-lg overflow-hidden flex flex-col text-sm text-secondary min-w-[220px]"
       style={{ top: menuTop, left: menuLeft }}
     >
