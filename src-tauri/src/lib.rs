@@ -1,6 +1,7 @@
 use tauri::Manager;
 
 mod commands;
+mod course;
 mod file_index;
 mod media_server;
 mod playback;
@@ -67,6 +68,9 @@ pub fn run() {
             commands::get_settings_path,
             commands::get_keybindings_path,
             commands::get_platform,
+            commands::resolve_course,
+            commands::mark_course,
+            commands::ensure_course_whiteboard,
             commands::pick_directory,
             commands::restore_workspace,
             commands::read_dir,
