@@ -1,4 +1,5 @@
-//! OpenAI-compatible Chat Completions (`/chat/completions`, `/models`).
+//! OpenAI-compatible Chat Completions (`/chat/completions`, `/models`) and
+//! embeddings (`/embeddings`).
 //!
 //! Covers LM Studio, llama.cpp server, OpenAI, OpenRouter, Groq and Ollama's
 //! `/v1`. `base_url` includes the version prefix, e.g.
@@ -71,6 +72,24 @@ impl Provider for OpenAiCompatible {
 
     fn decoder(&self) -> Box<dyn StreamDecoder> {
         Box::new(SseDecoder::default())
+    }
+
+    fn embed_request(
+        &self,
+        client: &Client,
+        model: &str,
+        input: &[String],
+        dimensions: Option<u32>,
+    ) -> Result<RequestBuilder, LlmError> {
+        Ok(self.auth(
+            client
+                .post(join_url(&self.base_url, "/embeddings"))
+                .json(&super::ollama::embed_body(model, input, dimensions)),
+        ))
+    }
+
+    fn parse_embeddings(&self, body: &[u8]) -> Result<Vec<Vec<f32>>, LlmError> {
+        super::embed::parse_openai(body)
     }
 }
 

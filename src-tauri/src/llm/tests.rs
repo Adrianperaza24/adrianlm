@@ -999,3 +999,389 @@ async fn live_anthropic_stream_cancel_and_models() {
     .unwrap();
     assert!(out.cancelled && chunks < 20);
 }
+
+// --- embeddings (R1) -----------------------------------------------------------
+
+use super::embed::{self, cosine, normalize, Embeddings};
+use super::embed_settings::{self, EmbeddingSettings, EmbeddingStore};
+
+fn texts(n: usize) -> Vec<String> {
+    (0..n).map(|i| format!("text {i}")).collect()
+}
+
+fn json_ok(body: &str) -> String {
+    format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{body}")
+}
+
+/// Serves `responses.len()` connections in order, one response each (`None`:
+/// accept and never answer). Returns the requests it saw once all are served
+/// or the client went away.
+async fn mock_seq(responses: Vec<Option<String>>) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let handle = tokio::spawn(async move {
+        let mut seen = Vec::new();
+        for r in responses {
+            let Ok(Ok((mut sock, _))) = tokio::time::timeout(Duration::from_secs(2), listener.accept()).await else {
+                break;
+            };
+            seen.push(read_request(&mut sock).await);
+            match r {
+                Some(r) => {
+                    let _ = sock.write_all(r.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+                None => {
+                    // Hold the socket until the client hangs up.
+                    let mut b = [0u8; 64];
+                    let _ = tokio::time::timeout(Duration::from_secs(5), sock.read(&mut b)).await;
+                }
+            }
+        }
+        seen
+    });
+    (base, handle)
+}
+
+fn body_of(request: &str) -> serde_json::Value {
+    let (_, body) = request.split_once("\r\n\r\n").unwrap();
+    serde_json::from_str(body).unwrap()
+}
+
+fn ollama_vectors(vs: &[Vec<f32>]) -> String {
+    json_ok(&serde_json::json!({ "model": "m", "embeddings": vs }).to_string())
+}
+
+async fn run_embed(p: &dyn Provider, t: &[String], dims: Option<u32>, batch: usize) -> Result<Embeddings, LlmError> {
+    embed::embed(&build_client(), p, "m", t, dims, batch, &CancellationToken::new(), |_, _| {}).await
+}
+
+#[test]
+fn embed_bodies() {
+    let input = texts(2);
+    let p = OllamaNative::new("http://h", Some(8192));
+    let rb = p.embed_request(&build_client(), "qwen3-embedding:4b", &input, Some(1024)).unwrap().build().unwrap();
+    assert_eq!(rb.url().as_str(), "http://h/api/embed");
+    let body: serde_json::Value = serde_json::from_slice(rb.body().unwrap().as_bytes().unwrap()).unwrap();
+    assert_eq!(body, serde_json::json!({"model": "qwen3-embedding:4b", "input": ["text 0", "text 1"], "dimensions": 1024}));
+    // No `num_ctx` / options on embeddings; no dimensions when not set.
+    let rb = p.embed_request(&build_client(), "m", &input, None).unwrap().build().unwrap();
+    let body: serde_json::Value = serde_json::from_slice(rb.body().unwrap().as_bytes().unwrap()).unwrap();
+    assert!(body.get("dimensions").is_none() && body.get("options").is_none());
+
+    let o = OpenAiCompatible::new("https://api.example.com/v1/", Some("sk-x".into()));
+    let rb = o.embed_request(&build_client(), "text-embedding-3-small", &input, Some(512)).unwrap().build().unwrap();
+    assert_eq!(rb.url().as_str(), "https://api.example.com/v1/embeddings");
+    assert_eq!(rb.headers()["authorization"], "Bearer sk-x");
+    let body: serde_json::Value = serde_json::from_slice(rb.body().unwrap().as_bytes().unwrap()).unwrap();
+    assert_eq!(body, serde_json::json!({"model": "text-embedding-3-small", "input": ["text 0", "text 1"], "dimensions": 512}));
+}
+
+#[test]
+fn embed_response_parsing() {
+    let o = OpenAiCompatible::new("http://h/v1", None);
+    // `data` out of order → input order.
+    let body = br#"{"object":"list","data":[{"index":1,"embedding":[0,1]},{"index":0,"embedding":[1,0]}],"usage":{"prompt_tokens":4}}"#;
+    assert_eq!(o.parse_embeddings(body).unwrap(), vec![vec![1.0, 0.0], vec![0.0, 1.0]]);
+    for bad in [
+        &br#"{"data":[{"index":0,"embedding":[1]},{"index":0,"embedding":[1]}]}"#[..],
+        br#"{"data":[{"index":2,"embedding":[1]}]}"#,
+        br#"{"data":[{"index":0,"embedding":"AAAA"}]}"#, // base64: not requested, not accepted
+        br#"{"embeddings":[[1]]}"#,
+        b"not json",
+    ] {
+        assert!(matches!(o.parse_embeddings(bad), Err(LlmError::Protocol(_))), "{}", String::from_utf8_lossy(bad));
+    }
+    assert_eq!(
+        o.parse_embeddings(br#"{"error":{"message":"bad model","type":"invalid_request_error"}}"#),
+        Err(LlmError::Api { status: None, message: "bad model".into() })
+    );
+
+    let p = OllamaNative::new("http://h", None);
+    assert_eq!(p.parse_embeddings(br#"{"model":"m","embeddings":[[1,2],[3,4]]}"#).unwrap(), vec![vec![1.0, 2.0], vec![3.0, 4.0]]);
+    assert!(matches!(p.parse_embeddings(br#"{"model":"m"}"#), Err(LlmError::Protocol(_))));
+    assert_eq!(
+        p.parse_embeddings(br#"{"error":"model does not support embeddings"}"#),
+        Err(LlmError::Api { status: None, message: "model does not support embeddings".into() })
+    );
+}
+
+#[test]
+fn normalize_and_cosine() {
+    let v = normalize(vec![3.0, 4.0]).unwrap();
+    assert!((v[0] - 0.6).abs() < 1e-6 && (v[1] - 0.8).abs() < 1e-6);
+    assert!((cosine(&v, &v) - 1.0).abs() < 1e-6);
+    assert!(normalize(vec![0.0, 0.0]).is_err());
+    assert!(normalize(vec![f32::NAN, 1.0]).is_err());
+    assert!(normalize(vec![f32::INFINITY, 1.0]).is_err());
+    assert!(normalize(vec![]).is_err());
+}
+
+#[tokio::test]
+async fn embed_invalid_input_sends_nothing() {
+    // Nothing listens here; any request would be a Network error.
+    let p = OllamaNative::new("http://127.0.0.1:9", None);
+    for (t, dims, batch) in [
+        (vec!["a".to_string(), "  ".into()], None, 4),
+        (texts(1), None, 0),
+        (texts(1), None, embed::MAX_BATCH_SIZE + 1),
+        (texts(1), Some(0), 4),
+    ] {
+        assert!(matches!(run_embed(&p, &t, dims, batch).await, Err(LlmError::Invalid(_))));
+    }
+    let err = embed::embed(&build_client(), &p, " ", &texts(1), None, 1, &CancellationToken::new(), |_, _| {}).await;
+    assert!(matches!(err, Err(LlmError::Invalid(_))));
+    assert_eq!(run_embed(&p, &[], Some(1024), 4).await.unwrap(), Embeddings::default());
+}
+
+#[tokio::test]
+async fn anthropic_has_no_embeddings() {
+    let p = Anthropic::new("http://127.0.0.1:9/v1", Some("k".into()));
+    let err = run_embed(&p, &texts(1), None, 1).await.unwrap_err();
+    assert_eq!(err, LlmError::Invalid(super::anthropic::EMBEDDINGS_UNSUPPORTED.into()));
+}
+
+#[tokio::test]
+async fn ollama_embed_batches_in_order_and_normalises() {
+    let (base, seen) = mock_seq(vec![
+        Some(ollama_vectors(&[vec![3.0, 4.0, 0.0, 0.0], vec![0.0, 2.0, 0.0, 0.0]])),
+        Some(ollama_vectors(&[vec![0.0, 0.0, 5.0, 0.0], vec![1.0, 1.0, 1.0, 1.0]])),
+        Some(ollama_vectors(&[vec![0.0, 0.0, 0.0, -7.0]])),
+    ])
+    .await;
+    let p = OllamaNative::new(&base, Some(16_384));
+    let mut progress = Vec::new();
+    let out = embed::embed(&build_client(), &p, "qwen3-embedding:4b", &texts(5), Some(4), 2, &CancellationToken::new(), |d, t| {
+        progress.push((d, t))
+    })
+    .await
+    .unwrap();
+    assert_eq!(progress, vec![(2, 5), (4, 5), (5, 5)]);
+    assert_eq!((out.dims, out.vectors.len(), out.cancelled), (4, 5, false));
+    assert_eq!(out.vectors[0], vec![0.6, 0.8, 0.0, 0.0]);
+    assert_eq!(out.vectors[4], vec![0.0, 0.0, 0.0, -1.0]);
+    for v in &out.vectors {
+        assert!((cosine(v, v) - 1.0).abs() < 1e-5);
+    }
+    let seen = seen.await.unwrap();
+    assert_eq!(seen.len(), 3);
+    let inputs: Vec<_> = seen
+        .iter()
+        .map(|r| {
+            assert!(r.starts_with("POST /api/embed "), "{r}");
+            let b = body_of(r);
+            assert_eq!((b["model"].as_str(), b["dimensions"].as_u64()), (Some("qwen3-embedding:4b"), Some(4)));
+            b["input"].as_array().unwrap().iter().map(|s| s.as_str().unwrap().to_string()).collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(inputs, vec![texts(2), vec!["text 2".into(), "text 3".into()], vec!["text 4".to_string()]]);
+}
+
+#[tokio::test]
+async fn openai_embed_sends_bearer_and_orders_by_index() {
+    let body = r#"{"object":"list","data":[{"object":"embedding","index":1,"embedding":[0,0,2]},{"object":"embedding","index":0,"embedding":[2,0,0]}],"model":"m"}"#;
+    let (base, seen) = mock_seq(vec![Some(json_ok(body))]).await;
+    let p = OpenAiCompatible::new(&format!("{base}/v1"), Some("sk-test".into()));
+    let out = run_embed(&p, &texts(2), None, 8).await.unwrap();
+    assert_eq!(out.dims, 3);
+    assert_eq!(out.vectors, vec![vec![1.0, 0.0, 0.0], vec![0.0, 0.0, 1.0]]);
+    let seen = seen.await.unwrap();
+    let r = &seen[0];
+    assert!(r.starts_with("POST /v1/embeddings "), "{r}");
+    assert!(r.to_ascii_lowercase().contains("authorization: bearer sk-test"));
+    assert!(body_of(r).get("dimensions").is_none());
+}
+
+#[tokio::test]
+async fn embed_rejects_wrong_dimensions_and_counts() {
+    // Server ignores `dimensions` (old Ollama): 3 instead of 4.
+    let (base, _s) = mock_seq(vec![Some(ollama_vectors(&[vec![1.0, 2.0, 3.0]]))]).await;
+    let err = run_embed(&OllamaNative::new(&base, None), &texts(1), Some(4), 4).await.unwrap_err();
+    assert!(matches!(&err, LlmError::Protocol(m) if m.contains("3-dimensional") && m.contains("4 were requested")), "{err:?}");
+
+    // Without a requested size, a later batch of another length is refused.
+    let (base, _s) = mock_seq(vec![
+        Some(ollama_vectors(&[vec![1.0, 0.0]])),
+        Some(ollama_vectors(&[vec![1.0, 0.0, 0.0]])),
+    ])
+    .await;
+    let err = run_embed(&OllamaNative::new(&base, None), &texts(2), None, 1).await.unwrap_err();
+    assert!(matches!(&err, LlmError::Protocol(m) if m.contains("different lengths")), "{err:?}");
+
+    // One vector for two inputs.
+    let (base, _s) = mock_seq(vec![Some(ollama_vectors(&[vec![1.0, 0.0]]))]).await;
+    let err = run_embed(&OllamaNative::new(&base, None), &texts(2), None, 2).await.unwrap_err();
+    assert_eq!(err, LlmError::Protocol("1 vectors for 2 inputs".into()));
+
+    // A zero vector.
+    let (base, _s) = mock_seq(vec![Some(ollama_vectors(&[vec![0.0, 0.0]]))]).await;
+    let err = run_embed(&OllamaNative::new(&base, None), &texts(1), None, 2).await.unwrap_err();
+    assert!(matches!(err, LlmError::Protocol(_)));
+}
+
+#[tokio::test]
+async fn embed_http_errors_map_to_api_error() {
+    let head = "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"error\":\"model \\\"nope\\\" not found, try pulling it first\"}";
+    let (base, _s) = mock_seq(vec![Some(head.into())]).await;
+    let err = run_embed(&OllamaNative::new(&base, None), &texts(1), None, 1).await.unwrap_err();
+    assert_eq!(err, LlmError::Api { status: Some(404), message: "model \"nope\" not found, try pulling it first".into() });
+
+    let head = "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"error\":{\"message\":\"Incorrect API key provided\"}}";
+    let (base, _s) = mock_seq(vec![Some(head.into())]).await;
+    let err = run_embed(&OpenAiCompatible::new(&base, Some("bad".into())), &texts(1), None, 1).await.unwrap_err();
+    assert_eq!(err, LlmError::Api { status: Some(401), message: "Incorrect API key provided".into() });
+
+    // A failing later batch fails the whole call (the caller keeps nothing half-done).
+    let (base, _s) = mock_seq(vec![
+        Some(ollama_vectors(&[vec![1.0]])),
+        Some("HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\n\r\nboom".into()),
+    ])
+    .await;
+    let err = run_embed(&OllamaNative::new(&base, None), &texts(2), None, 1).await.unwrap_err();
+    assert_eq!(err, LlmError::Api { status: Some(500), message: "boom".into() });
+
+    let port = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
+    let err = run_embed(&OllamaNative::new(&format!("http://127.0.0.1:{port}"), None), &texts(1), None, 1)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, LlmError::Network(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn embed_cancel_between_batches_keeps_finished_ones() {
+    let (base, seen) = mock_seq(vec![
+        Some(ollama_vectors(&[vec![1.0, 0.0], vec![0.0, 1.0]])),
+        Some(ollama_vectors(&[vec![1.0, 0.0], vec![0.0, 1.0]])),
+    ])
+    .await;
+    let cancel = CancellationToken::new();
+    let c2 = cancel.clone();
+    let out = embed::embed(&build_client(), &OllamaNative::new(&base, None), "m", &texts(4), None, 2, &cancel, |_, _| c2.cancel())
+        .await
+        .unwrap();
+    assert!(out.cancelled);
+    assert_eq!((out.dims, out.vectors.len()), (2, 2));
+    assert_eq!(seen.await.unwrap().len(), 1, "no request after the cancel");
+}
+
+#[tokio::test]
+async fn embed_cancel_mid_request_hangs_up() {
+    // The server never answers (a model still loading).
+    let (base, seen) = mock_seq(vec![None]).await;
+    let cancel = CancellationToken::new();
+    let c2 = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        c2.cancel();
+    });
+    let out = tokio::time::timeout(
+        Duration::from_secs(5),
+        embed::embed(&build_client(), &OllamaNative::new(&base, None), "m", &texts(3), Some(1024), 8, &cancel, |_, _| {}),
+    )
+    .await
+    .expect("cancel returns promptly")
+    .unwrap();
+    assert!(out.cancelled && out.vectors.is_empty());
+    // The mock's read returns once the client dropped the connection.
+    tokio::time::timeout(Duration::from_secs(5), seen).await.expect("client hung up").unwrap();
+}
+
+#[test]
+fn embedding_settings_defaults_and_file() {
+    let d = EmbeddingSettings::default();
+    assert_eq!((d.provider_id.as_str(), d.model.as_str(), d.dimensions, d.batch_size), ("ollama", "qwen3-embedding:4b", Some(1024), 16));
+
+    let text = embed_settings::serialize(&d);
+    assert!(text.contains("\"version\": 1") && text.contains("\"providerId\": \"ollama\""), "{text}");
+    assert_eq!(embed_settings::parse(&text).unwrap(), d);
+    for bad in [
+        r#"{"version":2,"providerId":"ollama","model":"m","batchSize":4}"#,
+        r#"{"version":1,"providerId":"ollama","model":"m","batchSize":0}"#,
+        r#"{"version":1,"providerId":"ollama","model":"","batchSize":4}"#,
+        r#"{"version":1,"providerId":"ollama","model":"m","dimensions":4,"batchSize":4}"#,
+        r#"{"version":1,"providerId":"ollama","model":"m","batchSize":4,"apiKey":"sk-x"}"#,
+    ] {
+        assert!(embed_settings::parse(bad).is_err(), "{bad}");
+    }
+    // `dimensions` may be left out (the model's own size).
+    let s = embed_settings::parse(r#"{"version":1,"providerId":"p-1","model":"m","batchSize":4}"#).unwrap();
+    assert_eq!(s.dimensions, None);
+}
+
+#[test]
+fn embedding_store_load_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join(embed_settings::FILE_NAME);
+    // Missing file: defaults, nothing written.
+    let store = EmbeddingStore::load(dir.path());
+    assert_eq!(store.get(), EmbeddingSettings::default());
+    assert!(!file.exists());
+
+    let saved = store
+        .save(EmbeddingSettings { provider_id: " p-abc ".into(), model: " nomic-embed-text ".into(), dimensions: None, batch_size: 32 })
+        .unwrap();
+    assert_eq!((saved.provider_id.as_str(), saved.model.as_str()), ("p-abc", "nomic-embed-text"));
+    assert_eq!(EmbeddingStore::load(dir.path()).get(), saved, "survives a reload");
+
+    // An invalid save changes neither memory nor file.
+    let before = std::fs::read_to_string(&file).unwrap();
+    assert!(store.save(EmbeddingSettings { batch_size: 0, ..saved.clone() }).is_err());
+    assert_eq!(store.get(), saved);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+
+    // A broken file falls back to the defaults and is left alone.
+    std::fs::write(&file, "{ broken").unwrap();
+    assert_eq!(EmbeddingStore::load(dir.path()).get(), EmbeddingSettings::default());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "{ broken");
+}
+
+/// R1 live check: `LLM_TEST_EMBED_MODEL=qwen3-embedding:4b cargo test --lib
+/// live_ollama_embed -- --ignored --nocapture`. Needs `ollama serve` with the
+/// model pulled.
+#[tokio::test]
+#[ignore]
+async fn live_ollama_embed() {
+    let model = std::env::var("LLM_TEST_EMBED_MODEL").expect("set LLM_TEST_EMBED_MODEL");
+    let client = build_client();
+    let p = OllamaNative::new("http://127.0.0.1:11434", None);
+    let mut batch: Vec<String> = vec![
+        "Regularisation adds a penalty on large weights to the loss, which reduces overfitting.".into(),
+        "La regularización penaliza los pesos grandes para evitar el sobreajuste del modelo.".into(),
+        "The lecture on Thursday starts at nine in room 2.14.".into(),
+    ];
+    for i in 0..21 {
+        batch.push(format!(
+            "Passage {i}: the singular value decomposition factorises a matrix into U, Σ and Vᵀ; \
+             the rank equals the number of non-zero singular values, and truncating Σ gives the best low-rank approximation."
+        ));
+    }
+    let start = std::time::Instant::now();
+    let mut progress = Vec::new();
+    let out = embed::embed(&client, &p, &model, &batch, Some(1024), 8, &CancellationToken::new(), |d, t| progress.push((d, t)))
+        .await
+        .expect("embed");
+    let secs = start.elapsed().as_secs_f32();
+    println!("{} texts in {secs:.1}s, {} dims, batches {progress:?}", out.vectors.len(), out.dims);
+    assert_eq!((out.dims, out.vectors.len(), out.cancelled), (1024, batch.len(), false));
+    assert_eq!(progress.len(), 3);
+    for v in &out.vectors {
+        assert!((cosine(v, v) - 1.0).abs() < 1e-3);
+    }
+    let related = cosine(&out.vectors[0], &out.vectors[1]);
+    let unrelated = cosine(&out.vectors[0], &out.vectors[2]);
+    println!("related (en/es) {related:.3}, unrelated {unrelated:.3}");
+    assert!(related > unrelated + 0.1);
+
+    // Without `dimensions`: the model's own size.
+    let native = embed::embed(&client, &p, &model, &batch[..1], None, 1, &CancellationToken::new(), |_, _| {})
+        .await
+        .unwrap();
+    println!("native size: {}", native.dims);
+    assert!(native.dims >= 1024);
+
+    // Cancel after the first batch.
+    let cancel = CancellationToken::new();
+    let c2 = cancel.clone();
+    let out = embed::embed(&client, &p, &model, &batch, Some(1024), 8, &cancel, |_, _| c2.cancel()).await.unwrap();
+    assert!(out.cancelled && out.vectors.len() == 8);
+}
