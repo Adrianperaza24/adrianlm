@@ -26,7 +26,6 @@ Thumbs.db
 # Documentation
 *.md
 !README.md
-!/AdrianLM_*.md
 
 # User Templates
 .templates/
@@ -36,3 +35,6 @@ Thumbs.db
 sampleFlex/
 recovery.json
 .backup/
+
+# Course data (kept outside the public repo)
+/eval/
